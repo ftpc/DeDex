@@ -112,6 +112,7 @@ pub struct DedexApp {
     left_tab: LeftTab,
     right_tab: RightTab,
     loaded_dex_buffers: Vec<Vec<u8>>,
+    loaded_so_buffers: Vec<(String, Vec<u8>)>,
     show_left_panel: bool,
     left_minimized: bool,
     left_maximized: bool,
@@ -157,6 +158,7 @@ impl Default for DedexApp {
             left_tab: LeftTab::ProjectExplorer,
             right_tab: RightTab::SmaliAndCfg,
             loaded_dex_buffers: Vec::new(),
+            loaded_so_buffers: Vec::new(),
             show_left_panel: true,
             left_minimized: false,
             left_maximized: false,
@@ -190,6 +192,7 @@ impl DedexApp {
 
     fn close_package(&mut self) {
         self.loaded_dex_buffers.clear();
+        self.loaded_so_buffers.clear();
         self.classes.clear();
         self.archive_files.clear();
         self.symbol_index = SymbolIndex::new();
@@ -315,6 +318,9 @@ impl DedexApp {
                 self.findings.extend(scan_rodata_advisories(lib_name, ro));
             }
         }
+        drop(lib_refs);
+        drop(parsed_libs);
+        self.loaded_so_buffers = lib_buffers;
 
         self.status_msg = format!(
             "Loaded {:?}: {} classes, {} files, {} JNI xrefs, {} security findings",
@@ -581,8 +587,9 @@ impl DedexApp {
     }
 
     fn export_android_studio_gradle(&mut self) {
-        if self.loaded_dex_buffers.is_empty() {
-            self.status_msg = "Open an APK/DEX first before exporting Gradle project.".to_string();
+        if self.loaded_dex_buffers.is_empty() && self.loaded_so_buffers.is_empty() {
+            self.status_msg =
+                "Open an APK/DEX/.so first before exporting Gradle project.".to_string();
             return;
         }
         let budget = self.current_budget();
@@ -591,6 +598,8 @@ impl DedexApp {
             out_dir,
             self.manifest.as_ref(),
             &self.loaded_dex_buffers,
+            &self.loaded_so_buffers,
+            &self.jni_xrefs,
             &budget,
         ) {
             Ok(cnt) => {

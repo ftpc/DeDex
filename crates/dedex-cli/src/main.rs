@@ -21,7 +21,9 @@ use dedex_dex::{extract_embedded_dex_slices, DexFile};
 use dedex_jni::resolve_jni_xrefs;
 use dedex_learn::{evaluate_promotion_gate, synthesize_candidate_rules, FailureCorpus};
 use dedex_mcp::run_stdio_server;
-use dedex_native::{decompile_native_symbol, ElfFile};
+use dedex_native::{
+    decompile_native_symbol, emit_cmake_jni_project, sanitize_c_identifier, ElfFile,
+};
 use dedex_verify::{
     check_javac_recompilable, reverify_method_equivalence, verify_and_heal_method,
     ReverificationReport,
@@ -94,7 +96,11 @@ fn main() -> ExitCode {
                 .windows(2)
                 .find(|w| w[0] == "--fn")
                 .map(|w| w[1].as_str());
-            cmd_native(target, lib_filter, fn_filter, as_json)
+            let export_cmake = args
+                .windows(2)
+                .find(|w| w[0] == "--export-cmake")
+                .map(|w| w[1].as_str());
+            cmd_native(target, lib_filter, fn_filter, export_cmake, as_json)
         }
         "jni-xrefs" => cmd_jni_xrefs(target, as_json),
         "verify" => {
@@ -130,7 +136,7 @@ fn print_usage() {
     eprintln!("Usage:");
     eprintln!("  dedex info <file.apk|aab|dex|vdex|oat> [--json]");
     eprintln!("  dedex decomp <file.apk|dex|vdex|oat> [--class <substring>] [--json]");
-    eprintln!("  dedex native <file.apk|so> [--lib <name>] [--fn <symbol>] [--json]");
+    eprintln!("  dedex native <file.apk|so> [--lib <name>] [--fn <symbol>] [--export-cmake <dir>] [--json]");
     eprintln!("  dedex jni-xrefs <file.apk> [--json]");
     eprintln!("  dedex verify <file.apk|dex> [--class <substring>] [--json]");
     eprintln!(
@@ -451,6 +457,7 @@ fn cmd_native(
     target: &str,
     lib_filter: Option<&str>,
     fn_filter: Option<&str>,
+    export_cmake: Option<&str>,
     as_json: bool,
 ) -> ExitCode {
     let source = match ByteSource::from_file(Path::new(target)) {
@@ -493,8 +500,10 @@ fn cmd_native(
     }
 
     let mut outputs = Vec::new();
-    for (_, buf) in &lib_buffers {
+    let mut per_lib: Vec<(String, Vec<dedex_native::NativeFunctionHir>)> = Vec::new();
+    for (lib_name, buf) in &lib_buffers {
         if let Ok(elf) = ElfFile::parse(buf) {
+            let mut lib_fns = Vec::new();
             for sym in &elf.dynamic_symbols {
                 if !sym.is_defined || !sym.is_function {
                     continue;
@@ -504,8 +513,48 @@ fn cmd_native(
                         continue;
                     }
                 }
-                outputs.push(decompile_native_symbol(&elf, sym, None, &budget));
+                let art = decompile_native_symbol(&elf, sym, None, &budget);
+                lib_fns.push(art.data.clone());
+                outputs.push(art);
             }
+            if !lib_fns.is_empty() {
+                per_lib.push((lib_name.clone(), lib_fns));
+            }
+        }
+    }
+
+    if let Some(cmake_dir) = export_cmake {
+        let out_dir = Path::new(cmake_dir);
+        if let Err(e) = std::fs::create_dir_all(out_dir) {
+            eprintln!("Error creating '{}': {e}", out_dir.display());
+            return ExitCode::from(3);
+        }
+        let mut exported_files = 0usize;
+        for (lib_name, fns) in &per_lib {
+            let stem = lib_name
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(lib_name)
+                .trim_start_matches("lib")
+                .trim_end_matches(".so");
+            let c_stem = sanitize_c_identifier(if stem.is_empty() {
+                "dedex_native"
+            } else {
+                stem
+            });
+            let refs: Vec<(&dedex_native::NativeFunctionHir, Option<&str>)> =
+                fns.iter().map(|f| (f, None)).collect();
+            let proj = emit_cmake_jni_project(lib_name, &refs);
+            let _ = std::fs::write(out_dir.join("jni_stubs.h"), &proj.jni_stubs_h);
+            let _ = std::fs::write(out_dir.join(format!("{c_stem}.c")), &proj.source_c);
+            let _ = std::fs::write(out_dir.join("CMakeLists.txt"), &proj.cmake_lists);
+            exported_files += 1;
+        }
+        if !as_json {
+            println!(
+                "Exported {exported_files} native C/CMake project(s) to {}",
+                out_dir.display()
+            );
         }
     }
 

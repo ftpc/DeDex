@@ -276,3 +276,256 @@ fn lift_aarch64_word(pc: u64, word: u32) -> NirOp {
         text: format!("insn {word:#010x}"),
     }
 }
+
+/// Generated Android NDK / C99 CMake project files for a lifted `.so` library.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeCmakeProject {
+    pub cmake_lists: String,
+    pub jni_stubs_h: String,
+    pub source_c: String,
+    pub function_count: usize,
+}
+
+/// Sanitizes a native symbol or library stem into a valid C99 identifier.
+pub fn sanitize_c_identifier(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        out.push_str("dedex_fn");
+    } else if out.as_bytes()[0].is_ascii_digit() {
+        out.insert_str(0, "fn_");
+    }
+    out
+}
+
+fn default_ret_reg(abi: AndroidAbi) -> &'static str {
+    match abi {
+        AndroidAbi::Arm64V8a => "x0",
+        AndroidAbi::ArmeabiV7a => "r0",
+        AndroidAbi::X86_64 | AndroidAbi::X86 => "rax",
+        _ => "ret_val",
+    }
+}
+
+fn collect_c_regs_and_calls(
+    hir: &NativeFunctionHir,
+) -> (
+    std::collections::BTreeSet<String>,
+    std::collections::BTreeSet<String>,
+) {
+    let mut regs = std::collections::BTreeSet::new();
+    let mut calls = std::collections::BTreeSet::new();
+    regs.insert(default_ret_reg(hir.abi).to_string());
+
+    for op in &hir.nir_ops {
+        match op {
+            NirOp::MovImm { dst, .. } => {
+                regs.insert(sanitize_c_identifier(dst));
+            }
+            NirOp::MovReg { dst, src } => {
+                regs.insert(sanitize_c_identifier(dst));
+                regs.insert(sanitize_c_identifier(src));
+            }
+            NirOp::Add { dst, lhs, rhs } | NirOp::Sub { dst, lhs, rhs } => {
+                regs.insert(sanitize_c_identifier(dst));
+                regs.insert(sanitize_c_identifier(lhs));
+                regs.insert(sanitize_c_identifier(rhs));
+            }
+            NirOp::Call { target } => {
+                calls.insert(sanitize_c_identifier(target));
+            }
+            NirOp::Ret | NirOp::Branch { .. } | NirOp::RawInsn { .. } => {}
+        }
+    }
+    (regs, calls)
+}
+
+/// Emits a standalone, C99-compilable function unit from a lifted `NativeFunctionHir`.
+pub fn emit_recompilable_c_unit(
+    hir: &NativeFunctionHir,
+    c_signature_override: Option<&str>,
+) -> String {
+    let fn_ident = sanitize_c_identifier(&hir.name);
+    let sig = c_signature_override
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("int64_t {fn_ident}(void* arg0, void* arg1)"));
+    let ret_reg = default_ret_reg(hir.abi);
+    let (regs, _) = collect_c_regs_and_calls(hir);
+
+    let mut out = String::new();
+    out.push_str(&format!(
+        "/* Recompilable C99 unit for {} ({:?} @ {:#x}) */\n",
+        hir.name, hir.abi, hir.addr
+    ));
+    out.push_str(&format!("{sig} {{\n"));
+    out.push_str("    (void)0;\n");
+    for reg in &regs {
+        out.push_str(&format!("    int64_t {reg} = 0;\n"));
+    }
+
+    let mut has_return = false;
+    for op in &hir.nir_ops {
+        match op {
+            NirOp::MovImm { dst, imm } => {
+                let d = sanitize_c_identifier(dst);
+                out.push_str(&format!("    {d} = (int64_t){imm};\n"));
+            }
+            NirOp::MovReg { dst, src } => {
+                let d = sanitize_c_identifier(dst);
+                let s = sanitize_c_identifier(src);
+                out.push_str(&format!("    {d} = {s};\n"));
+            }
+            NirOp::Add { dst, lhs, rhs } => {
+                let d = sanitize_c_identifier(dst);
+                let l = sanitize_c_identifier(lhs);
+                let r = sanitize_c_identifier(rhs);
+                out.push_str(&format!("    {d} = {l} + {r};\n"));
+            }
+            NirOp::Sub { dst, lhs, rhs } => {
+                let d = sanitize_c_identifier(dst);
+                let l = sanitize_c_identifier(lhs);
+                let r = sanitize_c_identifier(rhs);
+                out.push_str(&format!("    {d} = {l} - {r};\n"));
+            }
+            NirOp::Call { target } => {
+                let t = sanitize_c_identifier(target);
+                out.push_str(&format!("    {ret_reg} = {t}();\n"));
+            }
+            NirOp::Branch { cond, target } => {
+                if let Some(c) = cond {
+                    out.push_str(&format!("    /* branch if ({c}) -> {target:#x} */\n"));
+                } else {
+                    out.push_str(&format!("    /* branch -> {target:#x} */\n"));
+                }
+            }
+            NirOp::Ret => {
+                out.push_str(&format!("    return {ret_reg};\n"));
+                has_return = true;
+                break;
+            }
+            NirOp::RawInsn { addr, text, .. } => {
+                out.push_str(&format!("    /* {addr:#x}: {text} */\n"));
+            }
+        }
+    }
+
+    if !has_return {
+        out.push_str(&format!("    return {ret_reg};\n"));
+    }
+    out.push_str("}\n");
+    out
+}
+
+/// Emits an Android NDK / C99 `CMakeLists.txt`, `jni_stubs.h`, and `.c` source for lifted functions.
+pub fn emit_cmake_jni_project(
+    lib_name: &str,
+    functions: &[(&NativeFunctionHir, Option<&str>)],
+) -> NativeCmakeProject {
+    let stem = lib_name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(lib_name)
+        .trim_start_matches("lib")
+        .trim_end_matches(".so");
+    let c_lib_name = sanitize_c_identifier(if stem.is_empty() {
+        "dedex_native"
+    } else {
+        stem
+    });
+
+    let jni_stubs_h = r#"#ifndef DEDEX_JNI_STUBS_H
+#define DEDEX_JNI_STUBS_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#if defined(__has_include)
+#  if __has_include(<jni.h>)
+#    include <jni.h>
+#    define DEDEX_HAS_SYSTEM_JNI 1
+#  endif
+#endif
+
+#ifndef DEDEX_HAS_SYSTEM_JNI
+typedef int32_t jint;
+typedef int64_t jlong;
+typedef uint8_t jboolean;
+typedef int8_t jbyte;
+typedef void* jobject;
+typedef void* jclass;
+typedef void* jstring;
+typedef void* jbyteArray;
+typedef struct {
+    const void* functions;
+} JNIEnv;
+#  if defined(_WIN32)
+#    define JNIEXPORT __declspec(dllexport)
+#    define JNICALL __stdcall
+#  else
+#    define JNIEXPORT __attribute__((visibility("default")))
+#    define JNICALL
+#  endif
+#endif
+
+#endif /* DEDEX_JNI_STUBS_H */
+"#
+    .to_string();
+
+    let mut all_calls = std::collections::BTreeSet::new();
+    let mut defined_names = std::collections::BTreeSet::new();
+    for (hir, _) in functions {
+        defined_names.insert(sanitize_c_identifier(&hir.name));
+        let (_, calls) = collect_c_regs_and_calls(hir);
+        all_calls.extend(calls);
+    }
+
+    let mut source_c = String::new();
+    source_c.push_str("/* Auto-generated by DeDex Native C/CMake Exporter */\n");
+    source_c.push_str("#include \"jni_stubs.h\"\n\n");
+
+    let mut stub_count = 0usize;
+    for call_target in &all_calls {
+        if !defined_names.contains(call_target) {
+            source_c.push_str(&format!(
+                "static int64_t {call_target}(void) {{ return 0; }}\n"
+            ));
+            stub_count += 1;
+        }
+    }
+    if stub_count > 0 {
+        source_c.push('\n');
+    }
+
+    for (hir, sig_override) in functions {
+        source_c.push_str(&emit_recompilable_c_unit(hir, *sig_override));
+        source_c.push('\n');
+    }
+
+    let cmake_lists = format!(
+        "cmake_minimum_required(VERSION 3.22.1)\n\
+         project(\"{c_lib_name}\" C)\n\n\
+         set(CMAKE_C_STANDARD 99)\n\
+         set(CMAKE_C_STANDARD_REQUIRED ON)\n\n\
+         add_library({c_lib_name} SHARED {c_lib_name}.c)\n\
+         target_include_directories({c_lib_name} PRIVATE ${{CMAKE_CURRENT_SOURCE_DIR}})\n\n\
+         if(ANDROID)\n\
+             find_library(log-lib log)\n\
+             if(log-lib)\n\
+                 target_link_libraries({c_lib_name} ${{log-lib}})\n\
+             endif()\n\
+         endif()\n"
+    );
+
+    NativeCmakeProject {
+        cmake_lists,
+        jni_stubs_h,
+        source_c,
+        function_count: functions.len(),
+    }
+}
