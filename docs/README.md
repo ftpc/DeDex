@@ -21,3 +21,11 @@
 3. **Self-Healing:** 3-stage closed-loop verification (AST bisect, embedded type-check, and micro-emulated differential execution) repairs broken control flow and type inference automatically.
 4. **Self-Evolving (`dedex-learn`):** Fingerprints every fallback/failure case into a local Failure Corpus, synthesizes deterministic IR rewrite rules, and gates promotion on zero regressions and A/A speed benchmarks.
 5. **Everywhere Integration:** Single binary supporting **CLI**, **MCP**, **Agent**, **Standalone GUI**, and **Plugin** (for **RAA** and custom decryptor extensions).
+
+## Download & Local Build
+
+- **Prebuilt Releases:** Download `dedex-ui` and `dedex` binaries directly from [GitHub Releases](https://github.com/uditrajput/DeDex/releases/latest).
+- **Generate `target\release\dedex-ui.exe` Locally:**
+  ```powershell
+  cargo build --release -p dedex-cli -p dedex-ui
+  ```

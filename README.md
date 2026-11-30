@@ -6,7 +6,7 @@
   <img src="https://img.shields.io/badge/CLI%20COMMANDS-10%20COMMANDS-orange?style=for-the-badge" alt="10 CLI Commands" />
   <img src="https://img.shields.io/badge/MCP%20TOOLS-8%20TOOLS-purple?style=for-the-badge" alt="8 MCP Tools" />
   <br />
-  <img src="https://img.shields.io/badge/TESTS-19%20PASSING%20100%25-brightgreen?style=for-the-badge" alt="19 Tests Passing" />
+  <img src="https://img.shields.io/badge/TESTS-20%20PASSING%20100%25-brightgreen?style=for-the-badge" alt="20 Tests Passing" />
   <img src="https://img.shields.io/badge/CLIPPY-0%20WARNINGS-brightgreen?style=for-the-badge" alt="0 Warnings" />
   <img src="https://img.shields.io/badge/LICENSE-APACHE--2.0%20%2F%20MIT-blueviolet?style=for-the-badge" alt="License Apache-2.0 / MIT" />
 </p>
@@ -49,7 +49,7 @@
   - **Containers:** `.apk`, `.aab` (Protobuf `AndroidManifest.xml`), `.xapk`, `.apks` / `.apkm`, `.apex`.
   - **Signatures & Resources:** APK Signature Schemes v1, v2, v3, v3.1, Source Stamp, v4 (`.idsig`), binary `AXML`, and `resources.arsc` (standard, sparse, and `OFFSET16` compact tables).
   - **Dalvik / ART / Kotlin:** Zero-copy `memmap2` DEX (`035`–`041`), Compact DEX (`cdex001`), `.vdex`, `.odex`, `.oat`, `@kotlin.Metadata` protobuf wire decoding, Kotlin `suspend` / `data class` / synthetic lambda detection, and ProGuard/R8 `mapping.txt` retracing.
-  - **Native `.so` & Cross-Layer JNI:** Pure-Rust ELF32/ELF64 parser (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`, `riscv64`), NIR → HIR → C pseudocode lifting, and automated `Java_*` / `RegisterNatives` / `JNIEnv` cross-layer signature propagation.
+  - **Native `.so` & Cross-Layer JNI:** Pure-Rust ELF32/ELF64 parser (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`, `riscv64`), NIR → HIR → C pseudocode lifting, automated `Java_*` / `RegisterNatives` / `JNIEnv` cross-layer signature propagation, and **C99 / Android NDK `CMakeLists.txt` + `jni_stubs.h` export**.
   - **Hybrid Runtimes:** Auto-detection and extraction for **Flutter** (`libapp.so` Dart AOT snapshots), **React Native** (Hermes `.hbc`), **Unity** (`global-metadata.dat`), **Xamarin / .NET** (`ECMA-335` `.dll`), and **WebView** assets.
 - **5-Tier Never-Fail Cascade & DREAM-Style Structuring:**
   - Per-method panic (`catch_unwind`) and instruction/CFG budget isolation guarantees **100% method completion** across Tier 1 (Structured Java/Kotlin: `if/else`, `while`, `do-while`, `switch`, `try/catch`) through Tier 5 (Annotated Smali + `.dot` CFG).
@@ -78,11 +78,20 @@ Launch `dedex-ui.exe` for the 4-pane synchronized IDE featuring multi-tab decomp
 
 ## Quickstart
 
-### Build & Test
+### Download Prebuilt Binaries (Recommended)
+Download ready-to-run release binaries (`dedex-ui-x86_64-pc-windows-msvc.exe`, `dedex-x86_64-pc-windows-msvc.exe`, Linux, and macOS builds) directly from **[GitHub Releases](https://github.com/uditrajput/DeDex/releases/latest)**.
+
+### Build from Source (`target\release\dedex-ui.exe` & `dedex.exe`)
 ```powershell
+# Generate release Desktop IDE (.\target\release\dedex-ui.exe) and CLI (.\target\release\dedex.exe)
+cargo build --release -p dedex-cli -p dedex-ui
+
+# Or build only the Desktop IDE executable:
+cargo build --release -p dedex-ui
+
+# Run quality gates (Clippy + Workspace Tests)
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo build --release -p dedex-cli -p dedex-ui
 ```
 
 ### CLI Usage (`dedex.exe`)
@@ -96,8 +105,9 @@ cargo build --release -p dedex-cli -p dedex-ui
 # Search classes & methods (exact trigram or --fuzzy)
 .\target\release\dedex.exe search app.apk "Cipher" --fuzzy
 
-# Native .so lifting & cross-layer JNI xrefs
+# Native .so lifting, C99/CMake export & cross-layer JNI xrefs
 .\target\release\dedex.exe native app.apk --lib libnative.so
+.\target\release\dedex.exe native app.apk --export-cmake .\dedex_native_cmake
 .\target\release\dedex.exe jni-xrefs app.apk --json
 
 # Differential behavioral reverification (+ optional javac round-trip)

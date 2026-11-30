@@ -3,7 +3,16 @@
 ## v0.1.0 (Initial Pure-Rust Release)
 
 **Release Date:** 2026-11-30  
-**Status:** Production-ready 14-crate Cargo workspace (`0` clippy warnings under `-D warnings`, `19/19` unit tests passing, release binaries `dedex.exe` and `dedex-ui.exe` built and verified).
+**Status:** Production-ready 14-crate Cargo workspace (`0` clippy warnings under `-D warnings`, `20/20` unit tests passing, release binaries `dedex.exe` and `dedex-ui.exe` built and verified).
+
+### Direct Downloads
+Prebuilt release binaries (`dedex-ui-x86_64-pc-windows-msvc.exe`, `dedex-x86_64-pc-windows-msvc.exe`, Linux `x86_64-unknown-linux-gnu`, and macOS `aarch64-apple-darwin`) with `SHA256SUMS.txt` and build provenance attestations are published on **[GitHub Releases](https://github.com/uditrajput/DeDex/releases/latest)**.
+
+### Build Release Binaries Locally
+```powershell
+cargo build --release -p dedex-cli -p dedex-ui
+# Outputs: .\target\release\dedex.exe and .\target\release\dedex-ui.exe
+```
 
 ### Highlights
 
@@ -23,7 +32,7 @@
 - Zero-capability `DalvikMicroEmulator` (no syscalls, FS, or network) and `dedex-learn` Failure Corpus with zero-regression rule promotion gate.
 
 #### 3. Native `.so`, JNI & Hybrid Runtimes (`dedex-native`, `dedex-jni`, `dedex-hybrid`)
-- Pure-Rust ELF32/ELF64 parser (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`, `riscv64`) and NIR → HIR → C pseudocode lifter.
+- Pure-Rust ELF32/ELF64 parser (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`, `riscv64`), NIR → HIR → C pseudocode lifter, and compilable C99 / Android NDK `CMakeLists.txt` + `jni_stubs.h` export (`dedex native --export-cmake` and Gradle `src/main/cpp/`).
 - Automated `Java_*` / overloaded JNI symbol mangling, `JNI_OnLoad` / `RegisterNatives` detection, and Java ↔ C signature propagation.
 - Zero-config extractors for **Flutter** (`libapp.so`), **React Native** (Hermes `.hbc`), **Unity** (`global-metadata.dat`), **Xamarin / .NET** (`ECMA-335` `.dll`), and **WebView** assets.
 
@@ -36,5 +45,5 @@
 
 ### Quality & Verification Gates
 - `cargo clippy --workspace --all-targets -- -D warnings`: **0 warnings, 0 errors**
-- `cargo test --workspace`: **19 passed, 0 failed**
+- `cargo test --workspace`: **20 passed, 0 failed**
 - `cargo build --release -p dedex-cli -p dedex-ui`: **Succeeded (`dedex.exe` & `dedex-ui.exe`)**
