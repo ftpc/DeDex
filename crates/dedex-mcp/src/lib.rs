@@ -10,7 +10,7 @@ use dedex_dalvik_ir::decompile_class;
 use dedex_dex::DexFile;
 use dedex_hybrid::inspect_hybrid_apk;
 use dedex_jni::resolve_jni_xrefs;
-use dedex_native::{decompile_native_symbol, ElfFile};
+use dedex_native::{decompile_native_symbol_with_mode, ElfFile, NativeLiftMode};
 use dedex_verify::verify_and_heal_method;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -221,12 +221,17 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value, String> {
         }
         "dedex_decompile_native" => {
             let fn_name = args.get("symbol").and_then(Value::as_str).unwrap_or("");
+            let mode = match args.get("mode").and_then(Value::as_str) {
+                Some("fast") => NativeLiftMode::Fast,
+                Some("deep") => NativeLiftMode::Deep,
+                _ => NativeLiftMode::AutoCascade,
+            };
             let elf = ElfFile::parse(bytes).map_err(|e| e.to_string())?;
             let results: Vec<_> = elf
                 .dynamic_symbols
                 .iter()
                 .filter(|s| s.is_defined && s.is_function && s.name.contains(fn_name))
-                .map(|s| decompile_native_symbol(&elf, s, None, &budget))
+                .map(|s| decompile_native_symbol_with_mode(&elf, s, None, &budget, mode))
                 .collect();
             Ok(json!({ "functions": results }))
         }

@@ -120,7 +120,7 @@ jobs:
   sentry-release:
     name: Sentry release and commits
     needs: [attest-and-publish]
-    if: vars.SENTRY_ORG != '' && secrets.SENTRY_AUTH_TOKEN != ''
+    if: vars.SENTRY_ORG != ''
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
