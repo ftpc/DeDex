@@ -2,7 +2,8 @@ name: CI Fast Gate
 
 on:
   push:
-    branches: [main]
+    branches-ignore:
+      - "v*"
   pull_request:
   workflow_dispatch:
 
@@ -354,7 +355,7 @@ jobs:
 
   sentry-defects:
     name: sentry-defects
-    if: vars.SENTRY_ORG != '' && secrets.SENTRY_AUTH_TOKEN != ''
+    if: vars.SENTRY_ORG != ''
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
