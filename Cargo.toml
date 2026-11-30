@@ -36,17 +36,17 @@ crc32fast = "1.4"
 dashmap = "6.1"
 criterion = "0.5"
 
-dedex-core = { path = "crates/dedex-core" }
-dedex-container = { path = "crates/dedex-container" }
-dedex-dex = { path = "crates/dedex-dex" }
-dedex-dalvik-ir = { path = "crates/dedex-dalvik-ir" }
-dedex-native = { path = "crates/dedex-native" }
-dedex-jni = { path = "crates/dedex-jni" }
-dedex-hybrid = { path = "crates/dedex-hybrid" }
-dedex-verify = { path = "crates/dedex-verify" }
-dedex-learn = { path = "crates/dedex-learn" }
-dedex-mcp = { path = "crates/dedex-mcp" }
-dedex-agent = { path = "crates/dedex-agent" }
+dedex-core = { path = "crates/dedex-core", version = "0.1.0" }
+dedex-container = { path = "crates/dedex-container", version = "0.1.0" }
+dedex-dex = { path = "crates/dedex-dex", version = "0.1.0" }
+dedex-dalvik-ir = { path = "crates/dedex-dalvik-ir", version = "0.1.0" }
+dedex-native = { path = "crates/dedex-native", version = "0.1.0" }
+dedex-jni = { path = "crates/dedex-jni", version = "0.1.0" }
+dedex-hybrid = { path = "crates/dedex-hybrid", version = "0.1.0" }
+dedex-verify = { path = "crates/dedex-verify", version = "0.1.0" }
+dedex-learn = { path = "crates/dedex-learn", version = "0.1.0" }
+dedex-mcp = { path = "crates/dedex-mcp", version = "0.1.0" }
+dedex-agent = { path = "crates/dedex-agent", version = "0.1.0" }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
