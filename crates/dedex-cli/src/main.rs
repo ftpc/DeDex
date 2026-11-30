@@ -63,6 +63,11 @@ fn main() -> ExitCode {
     let cmd = args[1].as_str();
     let as_json = args.iter().any(|a| a == "--json");
 
+    if args.iter().any(|a| a == "--help" || a == "-h") || cmd == "help" {
+        print_usage();
+        return ExitCode::SUCCESS;
+    }
+
     if cmd == "mcp" {
         return match run_stdio_server() {
             Ok(()) => ExitCode::SUCCESS,

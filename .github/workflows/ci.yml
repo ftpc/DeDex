@@ -213,7 +213,6 @@ jobs:
 
   tests-macos:
     name: Tests (macOS)
-    if: github.ref == 'refs/heads/main' || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -224,7 +223,6 @@ jobs:
 
   tests-windows:
     name: Tests (Windows)
-    if: github.ref == 'refs/heads/main' || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -238,9 +236,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: rustsec/audit-check@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           arguments: check advisories bans
@@ -285,17 +280,6 @@ jobs:
       - name: Run differential Dalvik vs SSA IR reverification tests
         run: cargo test -p dedex-verify
 
-  base-vs-head:
-    name: base-vs-head
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Verify PR head compiles cleanly
-        run: cargo check --workspace --all-targets
-
   bench-smoke:
     name: FreshBench sweep smoke
     runs-on: ubuntu-latest
@@ -328,7 +312,6 @@ jobs:
 
   package-rehearsal:
     name: Package candidate rehearsal
-    if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -342,25 +325,6 @@ jobs:
         run: |
           cargo build --release -p dedex-cli -p dedex-ui
           ls -lh target/release/dedex target/release/dedex-ui
-
-  sccache-fallback:
-    name: sccache outage fallback
-    if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Clean build without compiler cache
-        run: cargo check -p dedex-core -p dedex-cli
-
-  sentry-defects:
-    name: sentry-defects
-    if: vars.SENTRY_ORG != ''
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Sync defect triage status
-        run: echo "Sentry integration configured for ${{ vars.SENTRY_ORG }}"
 
   ci-summary:
     name: CI Summary
