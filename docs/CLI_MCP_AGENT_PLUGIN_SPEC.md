@@ -13,8 +13,9 @@ dedex info app.apk --json
 dedex decomp app.apk --class com.example.Auth --json
 dedex search app.apk "Cipher" --fuzzy --json
 
-# Native & JNI cross-layer analysis
-dedex native app.apk --lib libnative.so --fn Java_com_example_Auth_sign
+# Native & JNI cross-layer analysis (Two-Mode: auto/deep/fast + C99/CMake export)
+dedex native app.apk --lib libnative.so --fn Java_com_example_Auth_sign --mode auto
+dedex native app.apk --export-cmake ./dedex_native_cmake
 dedex jni-xrefs app.apk --json
 
 # Self-healing verification, behavioral reverification & learning
@@ -40,7 +41,7 @@ Runs over `stdio` or `SSE` for AI coding assistants and **RAA**. Every response 
 | `dedex_decompile_class` | Decompile a class (Java/Kotlin + Smali fallback) with 5-tier cascade |
 | `dedex_decompile_method` | Targeted single-method decompilation + verification status |
 | `dedex_jni_xrefs` | Map Java `native` methods ↔ `RegisterNatives` / `Java_*` ↔ `.so` HIR |
-| `dedex_decompile_native` | SLEIGH → NIR → HIR C pseudocode for a `.so` function |
+| `dedex_decompile_native` | Two-Mode (`auto`/`deep`/`fast`) NIR → HIR C pseudocode for a `.so` function |
 | `dedex_emulate_decrypt` | Safely micro-emulate a string-decryption or unpacking routine |
 | `dedex_verify_method` | Run 3-stage self-healing & differential check on a method |
 

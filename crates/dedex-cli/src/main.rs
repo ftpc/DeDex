@@ -22,7 +22,8 @@ use dedex_jni::resolve_jni_xrefs;
 use dedex_learn::{evaluate_promotion_gate, synthesize_candidate_rules, FailureCorpus};
 use dedex_mcp::run_stdio_server;
 use dedex_native::{
-    decompile_native_symbol, emit_cmake_jni_project, sanitize_c_identifier, ElfFile,
+    decompile_native_symbol_with_mode, emit_cmake_jni_project, sanitize_c_identifier, ElfFile,
+    NativeLiftMode,
 };
 use dedex_verify::{
     check_javac_recompilable, reverify_method_equivalence, verify_and_heal_method,
@@ -100,7 +101,16 @@ fn main() -> ExitCode {
                 .windows(2)
                 .find(|w| w[0] == "--export-cmake")
                 .map(|w| w[1].as_str());
-            cmd_native(target, lib_filter, fn_filter, export_cmake, as_json)
+            let mode = match args
+                .windows(2)
+                .find(|w| w[0] == "--mode")
+                .map(|w| w[1].as_str())
+            {
+                Some("fast") => NativeLiftMode::Fast,
+                Some("deep") => NativeLiftMode::Deep,
+                _ => NativeLiftMode::AutoCascade,
+            };
+            cmd_native(target, lib_filter, fn_filter, export_cmake, mode, as_json)
         }
         "jni-xrefs" => cmd_jni_xrefs(target, as_json),
         "verify" => {
@@ -136,7 +146,7 @@ fn print_usage() {
     eprintln!("Usage:");
     eprintln!("  dedex info <file.apk|aab|dex|vdex|oat> [--json]");
     eprintln!("  dedex decomp <file.apk|dex|vdex|oat> [--class <substring>] [--json]");
-    eprintln!("  dedex native <file.apk|so> [--lib <name>] [--fn <symbol>] [--export-cmake <dir>] [--json]");
+    eprintln!("  dedex native <file.apk|so> [--lib <name>] [--fn <symbol>] [--mode auto|deep|fast] [--export-cmake <dir>] [--json]");
     eprintln!("  dedex jni-xrefs <file.apk> [--json]");
     eprintln!("  dedex verify <file.apk|dex> [--class <substring>] [--json]");
     eprintln!(
@@ -458,6 +468,7 @@ fn cmd_native(
     lib_filter: Option<&str>,
     fn_filter: Option<&str>,
     export_cmake: Option<&str>,
+    mode: NativeLiftMode,
     as_json: bool,
 ) -> ExitCode {
     let source = match ByteSource::from_file(Path::new(target)) {
@@ -513,7 +524,7 @@ fn cmd_native(
                         continue;
                     }
                 }
-                let art = decompile_native_symbol(&elf, sym, None, &budget);
+                let art = decompile_native_symbol_with_mode(&elf, sym, None, &budget, mode);
                 lib_fns.push(art.data.clone());
                 outputs.push(art);
             }

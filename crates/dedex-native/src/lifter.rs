@@ -8,6 +8,19 @@ use serde::{Deserialize, Serialize};
 
 use crate::elf::{AndroidAbi, ElfFile, ElfSymbol};
 
+/// Lifting mode for the Two-Mode Native Pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeLiftMode {
+    /// Fast, lightweight NirOp lifter (minimal budget, zero-overhead).
+    Fast,
+    /// Deep ISA lifter (arithmetic, bitwise, loads/stores, comparisons, conditional branches).
+    Deep,
+    /// Try Deep first; automatically fall back to Fast if Deep fails or hits Tier 5.
+    #[default]
+    AutoCascade,
+}
+
 /// Low-level P-code / NIR operation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NirOp {
@@ -26,6 +39,33 @@ pub enum NirOp {
     },
     Sub {
         dst: String,
+        lhs: String,
+        rhs: String,
+    },
+    Mul {
+        dst: String,
+        lhs: String,
+        rhs: String,
+    },
+    Bitwise {
+        op: String,
+        dst: String,
+        lhs: String,
+        rhs: String,
+    },
+    Load {
+        dst: String,
+        base: String,
+        offset: i64,
+        width_bytes: u8,
+    },
+    Store {
+        src: String,
+        base: String,
+        offset: i64,
+        width_bytes: u8,
+    },
+    Cmp {
         lhs: String,
         rhs: String,
     },
@@ -51,23 +91,76 @@ pub struct NativeFunctionHir {
     pub abi: AndroidAbi,
     pub addr: u64,
     pub size: u64,
+    #[serde(default)]
+    pub lift_mode: NativeLiftMode,
     pub c_pseudocode: String,
     pub nir_ops: Vec<NirOp>,
 }
 
-/// Lifts a symbol in an ELF `.so` into NIR -> HIR -> C pseudocode inside `run_isolated`.
+/// Lifts a symbol in an ELF `.so` into NIR -> HIR -> C pseudocode using `AutoCascade`
+/// (Deep ISA lifting first, automatic fallback to Fast lightweight lifting on failure).
 pub fn decompile_native_symbol(
     elf: &ElfFile<'_>,
     sym: &ElfSymbol,
     c_signature_override: Option<&str>,
     budget: &BudgetConfig,
 ) -> DecompiledArtifact<NativeFunctionHir> {
+    decompile_native_symbol_with_mode(
+        elf,
+        sym,
+        c_signature_override,
+        budget,
+        NativeLiftMode::AutoCascade,
+    )
+}
+
+/// Lifts a symbol in an ELF `.so` using an explicit `NativeLiftMode` (`Fast`, `Deep`, or `AutoCascade`).
+pub fn decompile_native_symbol_with_mode(
+    elf: &ElfFile<'_>,
+    sym: &ElfSymbol,
+    c_signature_override: Option<&str>,
+    budget: &BudgetConfig,
+    mode: NativeLiftMode,
+) -> DecompiledArtifact<NativeFunctionHir> {
+    match mode {
+        NativeLiftMode::Fast => lift_symbol_internal(elf, sym, c_signature_override, budget, false),
+        NativeLiftMode::Deep => lift_symbol_internal(elf, sym, c_signature_override, budget, true),
+        NativeLiftMode::AutoCascade => {
+            let deep = lift_symbol_internal(elf, sym, c_signature_override, budget, true);
+            if deep.tier_used != Tier::Tier5SmaliRaw {
+                return deep;
+            }
+            let mut fast = lift_symbol_internal(elf, sym, c_signature_override, budget, false);
+            fast.assumptions.push(Assumption {
+                kind: AssumptionKind::BudgetFallback,
+                message: "Deep native lift fell back to Fast mode".to_string(),
+                offset: Some(sym.addr),
+            });
+            fast
+        }
+    }
+}
+
+fn lift_symbol_internal(
+    elf: &ElfFile<'_>,
+    sym: &ElfSymbol,
+    c_signature_override: Option<&str>,
+    budget: &BudgetConfig,
+    deep_mode: bool,
+) -> DecompiledArtifact<NativeFunctionHir> {
+    let active_mode = if deep_mode {
+        NativeLiftMode::Deep
+    } else {
+        NativeLiftMode::Fast
+    };
     let sig = c_signature_override
         .map(str::to_string)
         .unwrap_or_else(|| format!("int64_t {}(void* arg0, void* arg1)", sym.name));
 
     let isolated = run_isolated(format!("decompile_native({})", sym.name), || {
-        let file_off = elf.vaddr_to_offset(sym.addr).unwrap_or(0);
+        let file_off = elf
+            .vaddr_to_offset(sym.addr)
+            .unwrap_or_else(|| (sym.addr as usize).min(elf.as_bytes().len()));
         let max_bytes = (sym.size as usize).clamp(4, 16_384);
         let code_slice = elf
             .as_bytes()
@@ -89,7 +182,11 @@ pub fn decompile_native_symbol(
                         code_slice[i * 4 + 3],
                     ]);
                     let pc = sym.addr + (i as u64) * 4;
-                    let op = lift_aarch64_word(pc, word);
+                    let op = if deep_mode {
+                        lift_aarch64_word_deep(pc, word)
+                    } else {
+                        lift_aarch64_word(pc, word)
+                    };
                     match &op {
                         NirOp::Ret => {
                             c_body.push_str("    return x0;\n");
@@ -102,13 +199,56 @@ pub fn decompile_native_symbol(
                         NirOp::MovReg { dst, src } => {
                             c_body.push_str(&format!("    {dst} = {src};\n"));
                         }
+                        NirOp::Add { dst, lhs, rhs } => {
+                            c_body.push_str(&format!("    {dst} = {lhs} + {rhs};\n"));
+                        }
+                        NirOp::Sub { dst, lhs, rhs } => {
+                            c_body.push_str(&format!("    {dst} = {lhs} - {rhs};\n"));
+                        }
+                        NirOp::Mul { dst, lhs, rhs } => {
+                            c_body.push_str(&format!("    {dst} = {lhs} * {rhs};\n"));
+                        }
+                        NirOp::Bitwise { op, dst, lhs, rhs } => {
+                            c_body.push_str(&format!("    {dst} = {lhs} {op} {rhs};\n"));
+                        }
+                        NirOp::Load {
+                            dst,
+                            base,
+                            offset,
+                            width_bytes,
+                        } => {
+                            c_body.push_str(&format!(
+                                "    {dst} = *(const int{}_t*)({base} + {offset:#x});\n",
+                                (*width_bytes as u16) * 8
+                            ));
+                        }
+                        NirOp::Store {
+                            src,
+                            base,
+                            offset,
+                            width_bytes,
+                        } => {
+                            c_body.push_str(&format!(
+                                "    *(int{}_t*)({base} + {offset:#x}) = {src};\n",
+                                (*width_bytes as u16) * 8
+                            ));
+                        }
+                        NirOp::Cmp { lhs, rhs } => {
+                            c_body.push_str(&format!("    /* cmp {lhs}, {rhs} */\n"));
+                        }
+                        NirOp::Branch { cond, target } => {
+                            if let Some(c) = cond {
+                                c_body.push_str(&format!("    if ({c}) goto loc_{target:x};\n"));
+                            } else {
+                                c_body.push_str(&format!("    goto loc_{target:x};\n"));
+                            }
+                        }
                         NirOp::Call { target } => {
                             c_body.push_str(&format!("    {target}();\n"));
                         }
                         NirOp::RawInsn { text, .. } => {
                             c_body.push_str(&format!("    /* {pc:#x}: {text} */\n"));
                         }
-                        _ => {}
                     }
                     nir_ops.push(op);
                 }
@@ -170,6 +310,43 @@ pub fn decompile_native_symbol(
                             });
                             i += 5;
                         }
+                        _ if deep_mode && b == 0x55 => {
+                            c_body.push_str("    /* push rbp */\n");
+                            nir_ops.push(NirOp::RawInsn {
+                                addr: pc,
+                                bytes: b as u32,
+                                text: "push rbp".to_string(),
+                            });
+                            i += 1;
+                        }
+                        _ if deep_mode && b == 0x5d => {
+                            c_body.push_str("    /* pop rbp */\n");
+                            nir_ops.push(NirOp::RawInsn {
+                                addr: pc,
+                                bytes: b as u32,
+                                text: "pop rbp".to_string(),
+                            });
+                            i += 1;
+                        }
+                        0x48 if deep_mode
+                            && i + 3 <= code_slice.len()
+                            && code_slice[i + 1] == 0x31
+                            && code_slice[i + 2] == 0xc0 =>
+                        {
+                            c_body.push_str("    rax = 0;\n");
+                            nir_ops.push(NirOp::MovImm {
+                                dst: "rax".to_string(),
+                                imm: 0,
+                            });
+                            i += 3;
+                        }
+                        0xeb if deep_mode && i + 2 <= code_slice.len() => {
+                            let rel = code_slice[i + 1] as i8;
+                            let target = (pc as i64 + 2 + rel as i64) as u64;
+                            c_body.push_str(&format!("    goto loc_{target:x};\n"));
+                            nir_ops.push(NirOp::Branch { cond: None, target });
+                            i += 2;
+                        }
                         _ => {
                             c_body.push_str(&format!("    /* {pc:#x}: x86 byte {b:#04x} */\n"));
                             nir_ops.push(NirOp::RawInsn {
@@ -201,6 +378,7 @@ pub fn decompile_native_symbol(
                 abi: elf.abi,
                 addr: sym.addr,
                 size: sym.size,
+                lift_mode: active_mode,
                 c_pseudocode: c_body,
                 nir_ops,
             },
@@ -224,6 +402,7 @@ pub fn decompile_native_symbol(
                     abi: elf.abi,
                     addr: sym.addr,
                     size: sym.size,
+                    lift_mode: active_mode,
                     c_pseudocode: format!("{sig} {{\n    /* Tier 5 Fallback: {err} */\n}}\n"),
                     nir_ops: Vec::new(),
                 },
@@ -275,6 +454,160 @@ fn lift_aarch64_word(pc: u64, word: u32) -> NirOp {
         bytes: word,
         text: format!("insn {word:#010x}"),
     }
+}
+
+fn lift_aarch64_word_deep(pc: u64, word: u32) -> NirOp {
+    let fast = lift_aarch64_word(pc, word);
+    if !matches!(fast, NirOp::RawInsn { .. }) {
+        return fast;
+    }
+
+    let rd = word & 0x1f;
+    let rn = (word >> 5) & 0x1f;
+    let rm = (word >> 16) & 0x1f;
+
+    // ADD Xd, Xn, #imm12 (0x91000000 mask 0xff800000)
+    if (word & 0xff80_0000) == 0x9100_0000 {
+        let imm12 = ((word >> 10) & 0xfff) as i64;
+        if imm12 == 0 {
+            return NirOp::MovReg {
+                dst: format!("x{rd}"),
+                src: format!("x{rn}"),
+            };
+        }
+        return NirOp::Add {
+            dst: format!("x{rd}"),
+            lhs: format!("x{rn}"),
+            rhs: format!("{imm12}"),
+        };
+    }
+
+    // SUB Xd, Xn, #imm12 (0xd1000000 mask 0xff800000)
+    if (word & 0xff80_0000) == 0xd100_0000 {
+        let imm12 = ((word >> 10) & 0xfff) as i64;
+        return NirOp::Sub {
+            dst: format!("x{rd}"),
+            lhs: format!("x{rn}"),
+            rhs: format!("{imm12}"),
+        };
+    }
+
+    // ADD Xd, Xn, Xm (0x8b000000 mask 0xff200000)
+    if (word & 0xff20_0000) == 0x8b00_0000 {
+        return NirOp::Add {
+            dst: format!("x{rd}"),
+            lhs: format!("x{rn}"),
+            rhs: format!("x{rm}"),
+        };
+    }
+
+    // SUB Xd, Xn, Xm (0xcb000000 mask 0xff200000)
+    if (word & 0xff20_0000) == 0xcb00_0000 {
+        return NirOp::Sub {
+            dst: format!("x{rd}"),
+            lhs: format!("x{rn}"),
+            rhs: format!("x{rm}"),
+        };
+    }
+
+    // MUL Xd, Xn, Xm (0x9b007c00 mask 0xffe0fc00)
+    if (word & 0xffe0_fc00) == 0x9b00_7c00 {
+        return NirOp::Mul {
+            dst: format!("x{rd}"),
+            lhs: format!("x{rn}"),
+            rhs: format!("x{rm}"),
+        };
+    }
+
+    // ORR Xd, Xn, Xm / MOV Xd, Xm when rn == 31 (0xaa000000 mask 0xff200000)
+    if (word & 0xff20_0000) == 0xaa00_0000 {
+        if rn == 31 {
+            return NirOp::MovReg {
+                dst: format!("x{rd}"),
+                src: format!("x{rm}"),
+            };
+        }
+        return NirOp::Bitwise {
+            op: "|".to_string(),
+            dst: format!("x{rd}"),
+            lhs: format!("x{rn}"),
+            rhs: format!("x{rm}"),
+        };
+    }
+
+    // AND Xd, Xn, Xm (0x8a000000 mask 0xff200000)
+    if (word & 0xff20_0000) == 0x8a00_0000 {
+        return NirOp::Bitwise {
+            op: "&".to_string(),
+            dst: format!("x{rd}"),
+            lhs: format!("x{rn}"),
+            rhs: format!("x{rm}"),
+        };
+    }
+
+    // EOR Xd, Xn, Xm (0xca000000 mask 0xff200000)
+    if (word & 0xff20_0000) == 0xca00_0000 {
+        return NirOp::Bitwise {
+            op: "^".to_string(),
+            dst: format!("x{rd}"),
+            lhs: format!("x{rn}"),
+            rhs: format!("x{rm}"),
+        };
+    }
+
+    // CMP Xn, Xm (SUBS XZR, Xn, Xm: 0xeb00001f mask 0xff20001f)
+    if (word & 0xff20_001f) == 0xeb00_001f {
+        return NirOp::Cmp {
+            lhs: format!("x{rn}"),
+            rhs: format!("x{rm}"),
+        };
+    }
+
+    // LDR Xt, [Xn, #imm12*8] (0xf9400000 mask 0xffc00000)
+    if (word & 0xffc0_0000) == 0xf940_0000 {
+        let imm12 = ((word >> 10) & 0xfff) as i64;
+        return NirOp::Load {
+            dst: format!("x{rd}"),
+            base: format!("x{rn}"),
+            offset: imm12 * 8,
+            width_bytes: 8,
+        };
+    }
+
+    // STR Xt, [Xn, #imm12*8] (0xf9000000 mask 0xffc00000)
+    if (word & 0xffc0_0000) == 0xf900_0000 {
+        let imm12 = ((word >> 10) & 0xfff) as i64;
+        return NirOp::Store {
+            src: format!("x{rd}"),
+            base: format!("x{rn}"),
+            offset: imm12 * 8,
+            width_bytes: 8,
+        };
+    }
+
+    // B imm26 (0x14000000 mask 0xfc000000)
+    if (word & 0xfc00_0000) == 0x1400_0000 {
+        let imm26 = ((word & 0x03ff_ffff) as i32) << 6 >> 6;
+        let target = (pc as i64 + (imm26 as i64) * 4) as u64;
+        return NirOp::Branch { cond: None, target };
+    }
+
+    // CBZ / CBNZ Xt, imm19 (0xb4000000 / 0xb5000000 mask 0xfe000000)
+    if (word & 0xfe00_0000) == 0xb400_0000 {
+        let imm19 = (((word >> 5) & 0x7ffff) as i32) << 13 >> 13;
+        let target = (pc as i64 + (imm19 as i64) * 4) as u64;
+        let op_cmp = if (word & 0x0100_0000) == 0 {
+            "=="
+        } else {
+            "!="
+        };
+        return NirOp::Branch {
+            cond: Some(format!("x{rd} {op_cmp} 0")),
+            target,
+        };
+    }
+
+    fast
 }
 
 /// Generated Android NDK / C99 CMake project files for a lifted `.so` library.
@@ -332,8 +665,27 @@ fn collect_c_regs_and_calls(
                 regs.insert(sanitize_c_identifier(dst));
                 regs.insert(sanitize_c_identifier(src));
             }
-            NirOp::Add { dst, lhs, rhs } | NirOp::Sub { dst, lhs, rhs } => {
+            NirOp::Add { dst, lhs, rhs }
+            | NirOp::Sub { dst, lhs, rhs }
+            | NirOp::Mul { dst, lhs, rhs }
+            | NirOp::Bitwise { dst, lhs, rhs, .. } => {
                 regs.insert(sanitize_c_identifier(dst));
+                if !lhs.chars().all(|c| c.is_ascii_digit()) {
+                    regs.insert(sanitize_c_identifier(lhs));
+                }
+                if !rhs.chars().all(|c| c.is_ascii_digit()) {
+                    regs.insert(sanitize_c_identifier(rhs));
+                }
+            }
+            NirOp::Load { dst, base, .. } => {
+                regs.insert(sanitize_c_identifier(dst));
+                regs.insert(sanitize_c_identifier(base));
+            }
+            NirOp::Store { src, base, .. } => {
+                regs.insert(sanitize_c_identifier(src));
+                regs.insert(sanitize_c_identifier(base));
+            }
+            NirOp::Cmp { lhs, rhs } => {
                 regs.insert(sanitize_c_identifier(lhs));
                 regs.insert(sanitize_c_identifier(rhs));
             }
@@ -390,8 +742,51 @@ pub fn emit_recompilable_c_unit(
             NirOp::Sub { dst, lhs, rhs } => {
                 let d = sanitize_c_identifier(dst);
                 let l = sanitize_c_identifier(lhs);
-                let r = sanitize_c_identifier(rhs);
+                let r = if rhs.chars().all(|c| c.is_ascii_digit()) {
+                    rhs.clone()
+                } else {
+                    sanitize_c_identifier(rhs)
+                };
                 out.push_str(&format!("    {d} = {l} - {r};\n"));
+            }
+            NirOp::Mul { dst, lhs, rhs } => {
+                let d = sanitize_c_identifier(dst);
+                let l = sanitize_c_identifier(lhs);
+                let r = sanitize_c_identifier(rhs);
+                out.push_str(&format!("    {d} = {l} * {r};\n"));
+            }
+            NirOp::Bitwise { op, dst, lhs, rhs } => {
+                let d = sanitize_c_identifier(dst);
+                let l = sanitize_c_identifier(lhs);
+                let r = sanitize_c_identifier(rhs);
+                out.push_str(&format!("    {d} = {l} {op} {r};\n"));
+            }
+            NirOp::Load {
+                dst,
+                base,
+                offset,
+                width_bytes,
+            } => {
+                let d = sanitize_c_identifier(dst);
+                let b = sanitize_c_identifier(base);
+                out.push_str(&format!(
+                    "    /* load{width_bytes} */ {d} = (int64_t)({b} + {offset});\n"
+                ));
+            }
+            NirOp::Store {
+                src,
+                base,
+                offset,
+                width_bytes,
+            } => {
+                let s = sanitize_c_identifier(src);
+                let b = sanitize_c_identifier(base);
+                out.push_str(&format!(
+                    "    /* store{width_bytes}: *({b} + {offset}) = {s} */\n"
+                ));
+            }
+            NirOp::Cmp { lhs, rhs } => {
+                out.push_str(&format!("    /* cmp {lhs}, {rhs} */\n"));
             }
             NirOp::Call { target } => {
                 let t = sanitize_c_identifier(target);
