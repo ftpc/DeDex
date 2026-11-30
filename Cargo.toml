@@ -1,0 +1,55 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/dedex-core",
+    "crates/dedex-container",
+    "crates/dedex-dex",
+    "crates/dedex-dalvik-ir",
+    "crates/dedex-native",
+    "crates/dedex-jni",
+    "crates/dedex-hybrid",
+    "crates/dedex-verify",
+    "crates/dedex-learn",
+    "crates/dedex-plugin",
+    "crates/dedex-cli",
+    "crates/dedex-mcp",
+    "crates/dedex-agent",
+    "crates/dedex-ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+
+[workspace.dependencies]
+thiserror = "2.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+memmap2 = "0.9"
+rayon = "1.10"
+flate2 = "1.0"
+sha2 = "0.10"
+sha1 = "0.10"
+md-5 = "0.10"
+crc32fast = "1.4"
+dashmap = "6.1"
+criterion = "0.5"
+
+dedex-core = { path = "crates/dedex-core" }
+dedex-container = { path = "crates/dedex-container" }
+dedex-dex = { path = "crates/dedex-dex" }
+dedex-dalvik-ir = { path = "crates/dedex-dalvik-ir" }
+dedex-native = { path = "crates/dedex-native" }
+dedex-jni = { path = "crates/dedex-jni" }
+dedex-hybrid = { path = "crates/dedex-hybrid" }
+dedex-verify = { path = "crates/dedex-verify" }
+dedex-learn = { path = "crates/dedex-learn" }
+dedex-mcp = { path = "crates/dedex-mcp" }
+dedex-agent = { path = "crates/dedex-agent" }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"

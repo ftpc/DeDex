@@ -1,0 +1,25 @@
+[package]
+name = "dedex-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dedex-core = { workspace = true }
+dedex-container = { workspace = true }
+dedex-dex = { workspace = true }
+dedex-dalvik-ir = { workspace = true }
+dedex-native = { workspace = true }
+dedex-jni = { workspace = true }
+dedex-hybrid = { workspace = true }
+dedex-verify = { workspace = true }
+dedex-learn = { workspace = true }
+dedex-mcp = { workspace = true }
+dedex-agent = { workspace = true }
+eframe = "0.29"
+image = { version = "0.25", default-features = false, features = ["png"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

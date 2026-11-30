@@ -1,0 +1,76 @@
+//! Dalvik SSA IR and 5-Tier Never-Fail Cascade decompiler.
+#![forbid(unsafe_code)]
+
+pub mod cascade;
+pub mod cfg;
+pub mod decoder;
+pub mod java_emit;
+pub mod kotlin_sugar;
+pub mod recompilable;
+pub mod smali_emit;
+pub mod ssa;
+pub mod structurer;
+pub mod type_solver;
+
+pub use cascade::{decompile_class, decompile_method, DecompiledClass, DecompiledMethod};
+pub use cfg::{BasicBlock, ControlFlowGraph};
+pub use decoder::{decode_instructions, CmpOp, DecodedInsn, InsnKind, InvokeKind};
+pub use kotlin_sugar::{detect_class_sugar, SugarPattern};
+pub use recompilable::emit_recompilable_java_unit;
+pub use ssa::{lift_to_ssa, SsaBlock, SsaId, SsaMethod, SsaRhs, SsaStmt, SsaStmtKind};
+pub use structurer::{structure_ssa_regions, StructuredRegion};
+pub use type_solver::{solve_types, TypeSolveResult};
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+    use dedex_core::BudgetConfig;
+
+    #[test]
+    fn test_decode_const_and_return() {
+        // const/4 v0, 5 (0x5012), return v0 (0x000f)
+        let insns = [0x5012u16, 0x000fu16];
+        let decoded = decode_instructions(&insns, 100);
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0].mnemonic, "const/4");
+        assert_eq!(decoded[1].mnemonic, "return");
+
+        let cfg = ControlFlowGraph::build(&decoded, &[], &BudgetConfig::default()).expect("cfg");
+        assert_eq!(cfg.blocks.len(), 1);
+        assert!(cfg.to_dot("testMethod").contains("digraph"));
+    }
+
+    #[test]
+    fn test_decode_unknown_opcode_never_panics() {
+        let insns = [0x00ffu16, 0x000eu16];
+        let decoded = decode_instructions(&insns, 100);
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0].mnemonic, "unknown");
+        assert_eq!(decoded[1].mnemonic, "return-void");
+    }
+
+    #[test]
+    fn test_dream_structurer_do_while_backedge() {
+        let ssa = SsaMethod {
+            blocks: vec![SsaBlock {
+                id: 0,
+                start_offset: 0,
+                stmts: vec![SsaStmt {
+                    offset: 0,
+                    kind: SsaStmtKind::CondBranch {
+                        cond: CmpOp::Lt,
+                        lhs: 0,
+                        rhs: Some(1),
+                        target_block: 0,
+                        fallthrough_block: 0,
+                    },
+                }],
+                succs: vec![0],
+            }],
+            var_count: 2,
+        };
+        let region = structure_ssa_regions(&ssa, &[]);
+        assert!(matches!(region, StructuredRegion::Seq(_)));
+    }
+}

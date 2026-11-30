@@ -1,0 +1,27 @@
+[package]
+name = "dedex-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "dedex"
+path = "src/main.rs"
+
+[dependencies]
+dedex-core = { workspace = true }
+dedex-container = { workspace = true }
+dedex-dex = { workspace = true }
+dedex-dalvik-ir = { workspace = true }
+dedex-native = { workspace = true }
+dedex-jni = { workspace = true }
+dedex-verify = { workspace = true }
+dedex-learn = { workspace = true }
+dedex-mcp = { workspace = true }
+dedex-agent = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+rayon = { workspace = true }
+
+[lints]
+workspace = true

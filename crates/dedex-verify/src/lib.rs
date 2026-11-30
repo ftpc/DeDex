@@ -1,0 +1,53 @@
+//! Sandboxed Dalvik micro-emulator and 3-stage self-healing verifier.
+#![forbid(unsafe_code)]
+
+pub mod emu;
+pub mod healer;
+pub mod reverify;
+
+pub use emu::{DalvikMicroEmulator, EmuOutcome, EmuValue};
+pub use healer::verify_and_heal_method;
+pub use reverify::{
+    check_javac_recompilable, reverify_method_equivalence, Divergence, MethodReverifyResult,
+    ReverificationReport, SsaInterpreter,
+};
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+    use dedex_core::{BudgetConfig, VerificationStatus};
+    use dedex_dalvik_ir::{decode_instructions, lift_to_ssa, ControlFlowGraph};
+    use dedex_dex::DexFile;
+
+    #[test]
+    fn test_micro_emulator_const_and_return() {
+        let insns = decode_instructions(&[0x5012u16, 0x000fu16], 100);
+        let emu = DalvikMicroEmulator::default();
+        let out = emu.execute(&insns, &[]).expect("emu ok");
+        assert_eq!(out.return_value, Some(EmuValue::Int(5)));
+    }
+
+    #[test]
+    fn test_differential_reverify_arithmetic_and_branch() {
+        // Dalvik program:
+        // 0000: const/4 v0, 7        (0x7012)
+        // 0001: add-int/lit8 v1, v0, 3  (0x01d8, 0x0300)
+        // 0003: return v1            (0x010f)
+        let words = [0x7012u16, 0x01d8u16, 0x0300u16, 0x010fu16];
+        let insns = decode_instructions(&words, 100);
+        let cfg = ControlFlowGraph::build(&insns, &[], &BudgetConfig::default()).expect("cfg");
+
+        let mut min_dex = vec![0u8; 112];
+        min_dex[0..8].copy_from_slice(b"dex\n039\0");
+        min_dex[32..36].copy_from_slice(&112u32.to_le_bytes());
+        min_dex[40..44].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        let dex = DexFile::parse(&min_dex).expect("dex");
+
+        let ssa = lift_to_ssa(&cfg, &dex);
+        let res = reverify_method_equivalence("compute()", &insns, &ssa);
+        assert_eq!(res.status, VerificationStatus::Verified);
+        assert!(res.divergences.is_empty());
+        assert_eq!(res.tests_run, 6);
+    }
+}

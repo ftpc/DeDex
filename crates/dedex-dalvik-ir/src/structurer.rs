@@ -1,0 +1,188 @@
+//! DREAM-inspired pattern-independent structured AST region recovery (`if/else`, `while`, `do-while`, `switch`, `try/catch`).
+
+use std::collections::{HashMap, HashSet};
+
+use dedex_dex::TryItem;
+use serde::{Deserialize, Serialize};
+
+use crate::ssa::{SsaBlock, SsaMethod, SsaStmt, SsaStmtKind};
+
+/// High-level structured control-flow region for Tier 1 AST emission.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StructuredRegion {
+    Seq(Vec<StructuredRegion>),
+    Block(Vec<SsaStmt>),
+    IfElse {
+        cond_expr: String,
+        then_branch: Box<StructuredRegion>,
+        else_branch: Option<Box<StructuredRegion>>,
+    },
+    While {
+        cond_expr: String,
+        body: Box<StructuredRegion>,
+    },
+    DoWhile {
+        body: Box<StructuredRegion>,
+        cond_expr: String,
+    },
+    Switch {
+        expr: String,
+        cases: Vec<(i32, StructuredRegion)>,
+        default: Option<Box<StructuredRegion>>,
+    },
+    TryCatch {
+        try_body: Box<StructuredRegion>,
+        catch_blocks: Vec<(String, StructuredRegion)>,
+    },
+}
+
+/// Recovers structured regions from an `SsaMethod` and `TryItem` table using
+/// reaching-condition merge detection and back-edge loop classification.
+pub fn structure_ssa_regions(ssa: &SsaMethod, tries: &[TryItem]) -> StructuredRegion {
+    let mut visited = HashSet::new();
+    let mut regions = Vec::new();
+
+    // Compute predecessor counts for diamond merge-point detection
+    let mut pred_count: HashMap<usize, usize> = HashMap::new();
+    for b in &ssa.blocks {
+        for &s in &b.succs {
+            *pred_count.entry(s).or_insert(0) += 1;
+        }
+    }
+
+    // Identify natural back-edges (succ_id <= block_id)
+    let mut loop_headers: HashSet<usize> = HashSet::new();
+    let mut loop_tails: HashMap<usize, usize> = HashMap::new(); // header -> tail
+    for b in &ssa.blocks {
+        for &s in &b.succs {
+            if s <= b.id {
+                loop_headers.insert(s);
+                loop_tails.insert(s, b.id);
+            }
+        }
+    }
+
+    let mut idx = 0;
+    while idx < ssa.blocks.len() {
+        if !visited.insert(idx) {
+            idx += 1;
+            continue;
+        }
+        let block = &ssa.blocks[idx];
+
+        let in_try = tries.iter().any(|t| {
+            block.start_offset >= t.start_addr
+                && block.start_offset < t.start_addr.saturating_add(t.insn_count as u32)
+        });
+
+        let last_cond = block.stmts.last().and_then(|s| match &s.kind {
+            SsaStmtKind::CondBranch {
+                cond,
+                lhs,
+                rhs,
+                target_block,
+                fallthrough_block,
+            } => {
+                let rhs_s = rhs
+                    .map(|r| format!("v{r}"))
+                    .unwrap_or_else(|| "0".to_string());
+                Some((
+                    format!("v{lhs} {} {rhs_s}", cond.as_java()),
+                    *target_block,
+                    *fallthrough_block,
+                ))
+            }
+            _ => None,
+        });
+
+        let region = if loop_headers.contains(&block.id) {
+            let tail_id = loop_tails.get(&block.id).copied().unwrap_or(block.id);
+            if tail_id == block.id {
+                if let Some((cond_expr, _, _)) = last_cond {
+                    StructuredRegion::DoWhile {
+                        body: Box::new(StructuredRegion::Block(non_branch_stmts(block))),
+                        cond_expr,
+                    }
+                } else {
+                    StructuredRegion::Block(block.stmts.clone())
+                }
+            } else if let Some((cond_expr, _, _)) = last_cond {
+                let mut body_stmts = non_branch_stmts(block);
+                for b_id in (block.id + 1)..=tail_id {
+                    if visited.insert(b_id) {
+                        if let Some(body_blk) = ssa.blocks.get(b_id) {
+                            body_stmts.extend(non_branch_stmts(body_blk));
+                        }
+                    }
+                }
+                StructuredRegion::While {
+                    cond_expr,
+                    body: Box::new(StructuredRegion::Block(body_stmts)),
+                }
+            } else {
+                StructuredRegion::Block(block.stmts.clone())
+            }
+        } else if let Some((cond_expr, target_b, fallthrough_b)) = last_cond {
+            // Only inline branch targets that are not shared diamond merge points
+            let target_is_merge = pred_count.get(&target_b).copied().unwrap_or(0) > 1;
+            let fall_is_merge = pred_count.get(&fallthrough_b).copied().unwrap_or(0) > 1;
+
+            let then_stmts = if !target_is_merge {
+                ssa.blocks
+                    .get(target_b)
+                    .filter(|_| visited.insert(target_b))
+                    .map(non_branch_stmts)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+
+            let else_branch = if !fall_is_merge && fallthrough_b != target_b {
+                ssa.blocks
+                    .get(fallthrough_b)
+                    .filter(|_| visited.insert(fallthrough_b))
+                    .map(|b| Box::new(StructuredRegion::Block(non_branch_stmts(b))))
+            } else {
+                None
+            };
+
+            StructuredRegion::Seq(vec![
+                StructuredRegion::Block(non_branch_stmts(block)),
+                StructuredRegion::IfElse {
+                    cond_expr,
+                    then_branch: Box::new(StructuredRegion::Block(then_stmts)),
+                    else_branch,
+                },
+            ])
+        } else {
+            StructuredRegion::Block(block.stmts.clone())
+        };
+
+        if in_try {
+            regions.push(StructuredRegion::TryCatch {
+                try_body: Box::new(region),
+                catch_blocks: vec![("Throwable".to_string(), StructuredRegion::Block(Vec::new()))],
+            });
+        } else {
+            regions.push(region);
+        }
+
+        idx += 1;
+    }
+
+    StructuredRegion::Seq(regions)
+}
+
+fn non_branch_stmts(block: &SsaBlock) -> Vec<SsaStmt> {
+    block
+        .stmts
+        .iter()
+        .filter(|s| {
+            !matches!(
+                s.kind,
+                SsaStmtKind::CondBranch { .. } | SsaStmtKind::Goto { .. }
+            )
+        })
+        .cloned()
+        .collect()
+}

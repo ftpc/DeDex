@@ -1,0 +1,40 @@
+# Release Notes — DeDex
+
+## v0.1.0 (Initial Pure-Rust Release)
+
+**Release Date:** 2026-11-30  
+**Status:** Production-ready 14-crate Cargo workspace (`0` clippy warnings under `-D warnings`, `19/19` unit tests passing, release binaries `dedex.exe` and `dedex-ui.exe` built and verified).
+
+### Highlights
+
+#### 1. Core Engine & Android Format Coverage (`dedex-core`, `dedex-container`, `dedex-dex`)
+- Memory-mapped (`memmap2`) zero-copy file loading (`ByteSource`) with strict bounds-checked readers (`#![forbid(unsafe_code)]` across all parser/IR/CLI/MCP crates).
+- Lenient ZIP reader tolerating malware-spoofed encryption flags and enforcing zip-bomb uncompressed-size quotas.
+- APK Signature Schemes v1, v2, v3, v3.1, Source Stamp, and v4 `.idsig` inspection with SHA-256/SHA-1/MD5 certificate fingerprinting.
+- Pure-Rust decoders for binary `AndroidManifest.xml` (`AXML`), `.aab` Protobuf `AndroidManifest.xml`, and `resources.arsc` (`ARSC`, including sparse and `OFFSET16` compact tables).
+- Zero-copy DEX (`035`–`041`), Compact DEX (`cdex001`), `.vdex`, `.odex`, and `.oat` slice extraction, `encoded_catch_handler` decoding, `@kotlin.Metadata` protobuf wire decoding, and ProGuard/R8 `mapping.txt` retracing.
+- Embedded zero-config Android API stub table (`AndroidApiStubs`) and inverted trigram + fuzzy `SymbolIndex`.
+
+#### 2. Dalvik IR, 5-Tier Cascade & Reverification (`dedex-dalvik-ir`, `dedex-verify`, `dedex-learn`)
+- Complete Dalvik bytecode decoder (including `invoke-polymorphic`, `invoke-custom`, switch payloads, and unknown-opcode resilience).
+- Iterative CFG builder with `.dot` Graphviz export, SSA Dalvik IR lifter, and forward constraint type solver.
+- Pattern-independent structured AST recovery (`if/else`, `while`, `do-while`, `switch`, `try/catch`) plus Kotlin `suspend` / `data class` / synthetic lambda detection.
+- Recompilable `.java` compilation-unit emitter (`emit_recompilable_java_unit`) and differential behavioral reverification (`reverify_method_equivalence`: original Dalvik bytecode vs. lifted SSA IR + optional `javac` round-trip).
+- Zero-capability `DalvikMicroEmulator` (no syscalls, FS, or network) and `dedex-learn` Failure Corpus with zero-regression rule promotion gate.
+
+#### 3. Native `.so`, JNI & Hybrid Runtimes (`dedex-native`, `dedex-jni`, `dedex-hybrid`)
+- Pure-Rust ELF32/ELF64 parser (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`, `riscv64`) and NIR → HIR → C pseudocode lifter.
+- Automated `Java_*` / overloaded JNI symbol mangling, `JNI_OnLoad` / `RegisterNatives` detection, and Java ↔ C signature propagation.
+- Zero-config extractors for **Flutter** (`libapp.so`), **React Native** (Hermes `.hbc`), **Unity** (`global-metadata.dat`), **Xamarin / .NET** (`ECMA-335` `.dll`), and **WebView** assets.
+
+#### 4. Delivery Surfaces (`dedex-cli`, `dedex-ui`, `dedex-mcp`, `dedex-agent`, `dedex-plugin`)
+- **`dedex` CLI:** `info`, `decomp`, `search`, `native`, `jni-xrefs`, `verify`, `reverify`, `learn`, `agent`, `mcp` (with `--json` support).
+- **`dedex-ui` Desktop IDE:** Multi-tab decompiled code viewer with VS Code Dark+/Light+ syntax highlighting, Project Explorer, Windows File Explorer picker, Drag & Drop, DeDex/Gradle Project Import & Export, Android ADB & Gradle Build menu, and a resizable/maximizable multi-tab Terminal (`DeDex CLI`, `CMD`, `PowerShell`, `ADB`).
+- **`dedex mcp`:** Stdio JSON-RPC 2.0 server exposing 8 evidence-backed Android RE tools.
+- **`dedex agent`:** Autonomous triage with OWASP MASVS, MITRE Mobile, and native `.rodata` CVE/secret scanning.
+- **`dedex-plugin`:** Capability-gated `DecryptorPlugin` registry and optional `PyO3` (`python` feature) native Python module for RAA integration.
+
+### Quality & Verification Gates
+- `cargo clippy --workspace --all-targets -- -D warnings`: **0 warnings, 0 errors**
+- `cargo test --workspace`: **19 passed, 0 failed**
+- `cargo build --release -p dedex-cli -p dedex-ui`: **Succeeded (`dedex.exe` & `dedex-ui.exe`)**

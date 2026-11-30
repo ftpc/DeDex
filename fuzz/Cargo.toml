@@ -1,0 +1,41 @@
+[package]
+name = "dedex-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+dedex-core = { path = "../crates/dedex-core" }
+dedex-container = { path = "../crates/dedex-container" }
+dedex-dex = { path = "../crates/dedex-dex" }
+dedex-dalvik-ir = { path = "../crates/dedex-dalvik-ir" }
+dedex-native = { path = "../crates/dedex-native" }
+
+[[bin]]
+name = "fuzz_apk_zip"
+path = "fuzz_targets/fuzz_apk_zip.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_axml_arsc"
+path = "fuzz_targets/fuzz_axml_arsc.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_dex_parser"
+path = "fuzz_targets/fuzz_dex_parser.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_dalvik_cfg"
+path = "fuzz_targets/fuzz_dalvik_cfg.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_elf_native"
+path = "fuzz_targets/fuzz_elf_native.rs"
+doc = false

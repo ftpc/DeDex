@@ -1,0 +1,1482 @@
+//! Standalone 4-pane IDE-style egui desktop GUI for DeDex.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod dialogs;
+mod project;
+mod syntax;
+mod terminal;
+
+use std::path::Path;
+use std::sync::Arc;
+
+use dedex_agent::cve_scan::scan_rodata_advisories;
+use dedex_agent::playbook::{run_security_playbook, AuditFinding};
+use dedex_container::{
+    decode_aab_manifest_proto, decode_axml, inspect_signatures, LenientZip, ManifestSummary,
+    SignatureReport,
+};
+use dedex_core::{
+    detect_file_kind, AndroidFileKind, BudgetConfig, ByteSource, IndexedItem, SymbolIndex, Tier,
+    VerificationStatus,
+};
+use dedex_dalvik_ir::{
+    decode_instructions, decompile_class, emit_recompilable_java_unit, lift_to_ssa,
+    ControlFlowGraph, DecompiledClass,
+};
+use dedex_dex::{extract_embedded_dex_slices, DexFile, ProguardMapping};
+use dedex_hybrid::{inspect_hybrid_apk, HybridReport};
+use dedex_jni::{resolve_jni_xrefs, JniXref};
+use dedex_learn::FailureCorpus;
+use dedex_native::ElfFile;
+use dedex_verify::{
+    reverify_method_equivalence, verify_and_heal_method, DalvikMicroEmulator, MethodReverifyResult,
+};
+use dialogs::{show_dialog, ActiveDialog};
+use eframe::egui;
+use project::{export_dedex_project, export_gradle_project, import_dedex_project, DedexProject};
+use serde::{Deserialize, Serialize};
+use syntax::highlight_code;
+use terminal::{pick_android_file_windows, run_shell, ConsolePanelState, TerminalKind};
+
+const ICON_PNG: &[u8] = include_bytes!("../../../images/icon.png");
+
+/// Visual badge for method verification & tier status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StatusBadge {
+    VerifiedGreen,
+    SelfHealedGold,
+    FallbackAmber,
+}
+
+impl StatusBadge {
+    /// Maps `(Tier, VerificationStatus)` to the UI badge color.
+    pub const fn from_status(tier: Tier, status: VerificationStatus) -> Self {
+        match (tier, status) {
+            (Tier::Tier1Structured, VerificationStatus::Verified) => Self::VerifiedGreen,
+            (Tier::Tier1Structured, VerificationStatus::Partial) => Self::SelfHealedGold,
+            _ => Self::FallbackAmber,
+        }
+    }
+
+    fn label_and_color(self) -> (&'static str, egui::Color32) {
+        match self {
+            Self::VerifiedGreen => ("Verified", egui::Color32::from_rgb(46, 160, 67)),
+            Self::SelfHealedGold => ("Self-Healed", egui::Color32::from_rgb(210, 153, 34)),
+            Self::FallbackAmber => ("Fallback", egui::Color32::from_rgb(219, 109, 40)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeftTab {
+    Classes,
+    ProjectExplorer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RightTab {
+    SmaliAndCfg,
+    JniXrefs,
+    ManifestAndHybrid,
+    SecurityAudit,
+    Reverification,
+}
+
+/// An open decompiled class tab in the center editor area.
+#[derive(Debug, Clone)]
+pub struct OpenClassTab {
+    pub descriptor: String,
+    pub short_name: String,
+    pub decompiled: DecompiledClass,
+    pub recompilable_java: String,
+    pub selected_method_idx: usize,
+}
+
+/// Synchronized IDE workspace model.
+pub struct DedexApp {
+    path_input: String,
+    search_query: String,
+    status_msg: String,
+    manifest: Option<ManifestSummary>,
+    signatures: Option<SignatureReport>,
+    hybrid: HybridReport,
+    findings: Vec<AuditFinding>,
+    jni_xrefs: Vec<JniXref>,
+    classes: Vec<String>,
+    archive_files: Vec<String>,
+    symbol_index: SymbolIndex,
+    selected_class: Option<String>,
+    open_tabs: Vec<OpenClassTab>,
+    active_center_tab: usize,
+    last_reverify: Option<MethodReverifyResult>,
+    left_tab: LeftTab,
+    right_tab: RightTab,
+    loaded_dex_buffers: Vec<Vec<u8>>,
+    show_left_panel: bool,
+    left_minimized: bool,
+    left_maximized: bool,
+    show_right_panel: bool,
+    right_minimized: bool,
+    right_maximized: bool,
+    center_maximized: bool,
+    dark_mode: bool,
+    active_dialog: ActiveDialog,
+    dialog_maximized: bool,
+    focus_search_next: bool,
+    max_insns: usize,
+    max_blocks: usize,
+    corpus_count: usize,
+    icon_tex: Option<egui::TextureHandle>,
+    proguard_map: Option<ProguardMapping>,
+    adb_path: String,
+    console: ConsolePanelState,
+}
+
+impl Default for DedexApp {
+    fn default() -> Self {
+        let corpus_count = FailureCorpus::load(Path::new(".dedex/failure_corpus.json"))
+            .map(|c| c.entries.len())
+            .unwrap_or(0);
+        Self {
+            path_input: String::new(),
+            search_query: String::new(),
+            status_msg: "Ready. Click Open (blank opens File Explorer) or drag & drop an .apk / .aab / .dex / .so."
+                .to_string(),
+            manifest: None,
+            signatures: None,
+            hybrid: HybridReport::default(),
+            findings: Vec::new(),
+            jni_xrefs: Vec::new(),
+            classes: Vec::new(),
+            archive_files: Vec::new(),
+            symbol_index: SymbolIndex::new(),
+            selected_class: None,
+            open_tabs: Vec::new(),
+            active_center_tab: 0,
+            last_reverify: None,
+            left_tab: LeftTab::ProjectExplorer,
+            right_tab: RightTab::SmaliAndCfg,
+            loaded_dex_buffers: Vec::new(),
+            show_left_panel: true,
+            left_minimized: false,
+            left_maximized: false,
+            show_right_panel: true,
+            right_minimized: false,
+            right_maximized: false,
+            center_maximized: false,
+            dark_mode: true,
+            active_dialog: ActiveDialog::None,
+            dialog_maximized: false,
+            focus_search_next: false,
+            max_insns: 250_000,
+            max_blocks: 32_768,
+            corpus_count,
+            icon_tex: None,
+            proguard_map: None,
+            adb_path: "adb".to_string(),
+            console: ConsolePanelState::default(),
+        }
+    }
+}
+
+impl DedexApp {
+    fn current_budget(&self) -> BudgetConfig {
+        BudgetConfig {
+            max_instructions: self.max_insns,
+            max_basic_blocks: self.max_blocks,
+            ..BudgetConfig::default()
+        }
+    }
+
+    fn close_package(&mut self) {
+        self.loaded_dex_buffers.clear();
+        self.classes.clear();
+        self.archive_files.clear();
+        self.symbol_index = SymbolIndex::new();
+        self.selected_class = None;
+        self.open_tabs.clear();
+        self.active_center_tab = 0;
+        self.manifest = None;
+        self.signatures = None;
+        self.hybrid = HybridReport::default();
+        self.findings.clear();
+        self.jni_xrefs.clear();
+        self.last_reverify = None;
+        self.status_msg = "Package closed.".to_string();
+    }
+
+    fn open_target(&mut self) {
+        let p = self.path_input.trim().trim_matches('"').to_string();
+        if p.is_empty() {
+            return;
+        }
+        if p.ends_with(".dedex.json") {
+            self.import_project_from_input();
+            return;
+        }
+        let source = match ByteSource::from_file(Path::new(&p)) {
+            Ok(s) => s,
+            Err(e) => {
+                self.status_msg = format!("Error opening '{p}': {e}");
+                return;
+            }
+        };
+        let bytes = source.as_bytes();
+        let kind = detect_file_kind(bytes, Some(&p));
+        let budget = self.current_budget();
+
+        self.close_package();
+
+        let mut lib_buffers: Vec<(String, Vec<u8>)> = Vec::new();
+        match kind {
+            AndroidFileKind::Apk
+            | AndroidFileKind::Aab
+            | AndroidFileKind::Xapk
+            | AndroidFileKind::Apks
+            | AndroidFileKind::Apex => {
+                if let Ok(zip) = LenientZip::parse(bytes) {
+                    self.archive_files = zip.entries().iter().map(|e| e.name.clone()).collect();
+                    self.signatures = inspect_signatures(bytes, &zip).ok();
+                    self.manifest = zip
+                        .find_entry("AndroidManifest.xml")
+                        .and_then(|e| zip.read_entry(e, &budget).ok())
+                        .and_then(|raw| decode_axml(&raw).ok())
+                        .or_else(|| {
+                            zip.find_entry("base/manifest/AndroidManifest.xml")
+                                .and_then(|e| zip.read_entry(e, &budget).ok())
+                                .and_then(|raw| decode_aab_manifest_proto(&raw).ok())
+                        });
+                    self.hybrid = inspect_hybrid_apk(&zip, &budget);
+                    for entry in zip.dex_entries() {
+                        if let Ok(raw) = zip.read_entry(entry, &budget) {
+                            self.loaded_dex_buffers.push(raw);
+                        }
+                    }
+                    for entry in zip.native_lib_entries() {
+                        if let Ok(raw) = zip.read_entry(entry, &budget) {
+                            lib_buffers.push((entry.name.clone(), raw));
+                        }
+                    }
+                }
+            }
+            AndroidFileKind::Dex | AndroidFileKind::Cdex => {
+                self.archive_files.push(p.clone());
+                self.loaded_dex_buffers.push(bytes.to_vec());
+            }
+            AndroidFileKind::Vdex | AndroidFileKind::Odex | AndroidFileKind::Oat => {
+                self.archive_files.push(p.clone());
+                if let Ok(slices) = extract_embedded_dex_slices(bytes) {
+                    for s in slices {
+                        self.loaded_dex_buffers
+                            .push(bytes[s.offset..s.offset + s.size].to_vec());
+                    }
+                }
+            }
+            AndroidFileKind::ElfSo => {
+                self.archive_files.push(p.clone());
+                lib_buffers.push((p.clone(), bytes.to_vec()));
+            }
+            _ => {}
+        }
+
+        for (d_idx, raw) in self.loaded_dex_buffers.iter().enumerate() {
+            if let Ok(dex) = DexFile::parse(raw) {
+                for i in 0..dex.class_count() {
+                    if let Ok(c) = dex.class_outline(i) {
+                        self.symbol_index.insert(IndexedItem {
+                            kind: "class",
+                            text: c.descriptor.clone(),
+                            source: format!("dex[{d_idx}]"),
+                            offset: None,
+                        });
+                        self.classes.push(c.descriptor);
+                    }
+                }
+            }
+        }
+
+        let parsed_dex: Vec<DexFile<'_>> = self
+            .loaded_dex_buffers
+            .iter()
+            .filter_map(|b| DexFile::parse(b).ok())
+            .collect();
+        let dex_refs: Vec<&DexFile<'_>> = parsed_dex.iter().collect();
+        let parsed_libs: Vec<(String, ElfFile<'_>)> = lib_buffers
+            .iter()
+            .filter_map(|(n, b)| ElfFile::parse(b).ok().map(|e| (n.clone(), e)))
+            .collect();
+        let lib_refs: Vec<(&str, &ElfFile<'_>)> =
+            parsed_libs.iter().map(|(n, e)| (n.as_str(), e)).collect();
+
+        self.jni_xrefs = resolve_jni_xrefs(&dex_refs, &lib_refs);
+        self.findings = run_security_playbook(self.manifest.as_ref(), &[]);
+        for (lib_name, elf) in &parsed_libs {
+            if let Some(ro) = elf.section_bytes(".rodata") {
+                self.findings.extend(scan_rodata_advisories(lib_name, ro));
+            }
+        }
+
+        self.status_msg = format!(
+            "Loaded {:?}: {} classes, {} files, {} JNI xrefs, {} security findings",
+            kind,
+            self.classes.len(),
+            self.archive_files.len(),
+            self.jni_xrefs.len(),
+            self.findings.len()
+        );
+    }
+
+    fn active_tab(&self) -> Option<&OpenClassTab> {
+        self.open_tabs.get(self.active_center_tab)
+    }
+
+    fn select_class(&mut self, desc: &str) {
+        self.selected_class = Some(desc.to_string());
+        self.last_reverify = None;
+        if let Some(existing_idx) = self.open_tabs.iter().position(|t| t.descriptor == desc) {
+            self.active_center_tab = existing_idx;
+            return;
+        }
+        let budget = self.current_budget();
+        for raw in &self.loaded_dex_buffers {
+            if let Ok(dex) = DexFile::parse(raw) {
+                for i in 0..dex.class_count() {
+                    if let Ok(outline) = dex.class_outline(i) {
+                        if outline.descriptor == desc {
+                            let mut cls = decompile_class(&dex, &outline, &budget);
+                            cls.methods = cls
+                                .methods
+                                .into_iter()
+                                .map(|m| verify_and_heal_method(m, None))
+                                .collect();
+                            let recomp = emit_recompilable_java_unit(&dex, &outline, &cls);
+                            let short_name = cls
+                                .java_name
+                                .rsplit('.')
+                                .next()
+                                .unwrap_or(&cls.java_name)
+                                .to_string();
+                            self.open_tabs.push(OpenClassTab {
+                                descriptor: desc.to_string(),
+                                short_name,
+                                decompiled: cls,
+                                recompilable_java: recomp,
+                                selected_method_idx: 0,
+                            });
+                            self.active_center_tab = self.open_tabs.len().saturating_sub(1);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn reverify_selected_method(&mut self) {
+        let Some(tab) = self.active_tab().cloned() else {
+            return;
+        };
+        let desc = tab.descriptor;
+        let m_idx = tab.selected_method_idx;
+        let budget = self.current_budget();
+        for raw in &self.loaded_dex_buffers {
+            if let Ok(dex) = DexFile::parse(raw) {
+                for i in 0..dex.class_count() {
+                    if let Ok(outline) = dex.class_outline(i) {
+                        if outline.descriptor == desc {
+                            let mut methods = outline.direct_methods.clone();
+                            methods.extend(outline.virtual_methods.clone());
+                            if let Some(m) = methods.get(m_idx) {
+                                if let Ok(code_item) = dex.code_item(m.code_off) {
+                                    let insns = decode_instructions(
+                                        &code_item.insns,
+                                        budget.max_instructions,
+                                    );
+                                    if let Ok(cfg) =
+                                        ControlFlowGraph::build(&insns, &code_item.tries, &budget)
+                                    {
+                                        let ssa = lift_to_ssa(&cfg, &dex);
+                                        let name = dex
+                                            .method_ref(m.method_idx)
+                                            .map(|r| r.name)
+                                            .unwrap_or_else(|_| "method".to_string());
+                                        let res = reverify_method_equivalence(&name, &insns, &ssa);
+                                        self.status_msg = format!(
+                                            "Reverified '{}': {:?} ({} seeds, {} divergences)",
+                                            res.method_name,
+                                            res.status,
+                                            res.tests_run,
+                                            res.divergences.len()
+                                        );
+                                        self.last_reverify = Some(res);
+                                        self.right_tab = RightTab::Reverification;
+                                    }
+                                }
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn micro_emulate_selected_method(&mut self) {
+        let Some(tab) = self.active_tab().cloned() else {
+            return;
+        };
+        let desc = tab.descriptor;
+        let m_idx = tab.selected_method_idx;
+        let budget = self.current_budget();
+        for raw in &self.loaded_dex_buffers {
+            if let Ok(dex) = DexFile::parse(raw) {
+                for i in 0..dex.class_count() {
+                    if let Ok(outline) = dex.class_outline(i) {
+                        if outline.descriptor == desc {
+                            let mut methods = outline.direct_methods.clone();
+                            methods.extend(outline.virtual_methods.clone());
+                            if let Some(m) = methods.get(m_idx) {
+                                if let Ok(code_item) = dex.code_item(m.code_off) {
+                                    let insns = decode_instructions(
+                                        &code_item.insns,
+                                        budget.max_instructions,
+                                    );
+                                    let emu = DalvikMicroEmulator::default();
+                                    match emu.execute(&insns, &[]) {
+                                        Ok(out) => {
+                                            self.status_msg = format!(
+                                                "Micro-Emulated: return={:?}, steps={}",
+                                                out.return_value, out.steps_executed
+                                            );
+                                        }
+                                        Err(e) => {
+                                            self.status_msg =
+                                                format!("Micro-Emulator stopped: {e}");
+                                        }
+                                    }
+                                }
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn run_adb_devices(&mut self) {
+        let out = run_shell(&self.adb_path, &["devices", "-l"]);
+        self.console.log_to_console("ADB Devices", &out);
+    }
+
+    fn run_adb_install(&mut self) {
+        let target = self.path_input.trim().trim_matches('"');
+        if target.is_empty() {
+            self.status_msg = "Open an .apk first before installing via ADB.".to_string();
+            return;
+        }
+        let out = run_shell(&self.adb_path, &["install", "-r", target]);
+        self.console
+            .log_to_console(&format!("ADB Install {target}"), &out);
+    }
+
+    fn run_adb_logcat(&mut self) {
+        let out = run_shell(&self.adb_path, &["logcat", "-d", "-t", "80"]);
+        self.console
+            .log_to_console("ADB Logcat (last 80 lines)", &out);
+    }
+
+    fn run_gradle_build(&mut self) {
+        let gradlew = Path::new("dedex_export_gradle").join("gradlew.bat");
+        let out = if gradlew.exists() {
+            run_shell(&gradlew.display().to_string(), &["assembleDebug"])
+        } else {
+            run_shell(
+                "cmd",
+                &["/C", "cd dedex_export_gradle && gradle assembleDebug"],
+            )
+        };
+        self.console.log_to_console("Android Gradle Build", &out);
+    }
+
+    fn export_current_java(&mut self) {
+        let Some(tab) = self.active_tab().cloned() else {
+            self.status_msg = "Nothing to export — select a class first.".to_string();
+            return;
+        };
+        let name = tab.decompiled.java_name.replace(['.', '$'], "_");
+        let out_dir = Path::new("dedex_out");
+        let _ = std::fs::create_dir_all(out_dir);
+        let out_file = out_dir.join(format!("{name}.java"));
+        match std::fs::write(&out_file, &tab.recompilable_java) {
+            Ok(()) => self.status_msg = format!("Exported {}", out_file.display()),
+            Err(e) => self.status_msg = format!("Export error: {e}"),
+        }
+    }
+
+    fn export_project_json(&mut self) {
+        let project = DedexProject {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            source_package: self.path_input.clone(),
+            manifest: self.manifest.clone(),
+            signatures: self.signatures.clone(),
+            hybrid: self.hybrid.clone(),
+            classes: self.classes.clone(),
+            jni_xrefs: self.jni_xrefs.clone(),
+            security_findings: self.findings.clone(),
+        };
+        let out_path = Path::new("dedex_out").join("project.dedex.json");
+        match export_dedex_project(&out_path, &project) {
+            Ok(()) => self.status_msg = format!("Exported DeDex project to {}", out_path.display()),
+            Err(e) => self.status_msg = format!("Export project error: {e}"),
+        }
+    }
+
+    fn import_project_from_input(&mut self) {
+        let target = if self.path_input.trim().is_empty() {
+            "dedex_out/project.dedex.json".to_string()
+        } else {
+            self.path_input.trim().trim_matches('"').to_string()
+        };
+        match import_dedex_project(Path::new(&target)) {
+            Ok(proj) => {
+                self.path_input = proj.source_package;
+                self.manifest = proj.manifest;
+                self.signatures = proj.signatures;
+                self.hybrid = proj.hybrid;
+                self.classes = proj.classes;
+                self.jni_xrefs = proj.jni_xrefs;
+                self.findings = proj.security_findings;
+                self.symbol_index = SymbolIndex::new();
+                for cls in &self.classes {
+                    self.symbol_index.insert(IndexedItem {
+                        kind: "class",
+                        text: cls.clone(),
+                        source: "imported_project".to_string(),
+                        offset: None,
+                    });
+                }
+                self.status_msg =
+                    format!("Imported DeDex project ({} classes)", self.classes.len());
+            }
+            Err(e) => self.status_msg = format!("Import project error ({target}): {e}"),
+        }
+    }
+
+    fn import_proguard_from_input(&mut self) {
+        let target = if self.path_input.trim().is_empty() {
+            "mapping.txt".to_string()
+        } else {
+            self.path_input.trim().trim_matches('"').to_string()
+        };
+        match std::fs::read_to_string(Path::new(&target)) {
+            Ok(raw) => {
+                let map = ProguardMapping::parse(&raw);
+                let count = map.classes.len();
+                self.proguard_map = Some(map);
+                self.status_msg = format!("Loaded ProGuard/R8 mapping ({count} class mappings)");
+            }
+            Err(e) => self.status_msg = format!("Import mapping.txt error ({target}): {e}"),
+        }
+    }
+
+    fn export_android_studio_gradle(&mut self) {
+        if self.loaded_dex_buffers.is_empty() {
+            self.status_msg = "Open an APK/DEX first before exporting Gradle project.".to_string();
+            return;
+        }
+        let budget = self.current_budget();
+        let out_dir = Path::new("dedex_export_gradle");
+        match export_gradle_project(
+            out_dir,
+            self.manifest.as_ref(),
+            &self.loaded_dex_buffers,
+            &budget,
+        ) {
+            Ok(cnt) => {
+                self.status_msg = format!(
+                    "Exported Android Studio / Gradle project ({cnt} classes) to {}",
+                    out_dir.display()
+                );
+            }
+            Err(e) => self.status_msg = format!("Gradle export error: {e}"),
+        }
+    }
+
+    fn export_security_report(&mut self) {
+        let out_dir = Path::new("dedex_out");
+        let _ = std::fs::create_dir_all(out_dir);
+        let out_file = out_dir.join("security_audit.json");
+        let json =
+            serde_json::to_string_pretty(&self.findings).unwrap_or_else(|_| "[]".to_string());
+        match std::fs::write(&out_file, json) {
+            Ok(()) => {
+                self.status_msg = format!("Exported security report to {}", out_file.display())
+            }
+            Err(e) => self.status_msg = format!("Security export error: {e}"),
+        }
+    }
+
+    fn render_console_contents(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let mut close_idx = None;
+            for (idx, tab) in self.console.tabs.iter().enumerate() {
+                let selected = self.console.active_tab == idx;
+                if ui.selectable_label(selected, &tab.title).clicked() {
+                    self.console.active_tab = idx;
+                }
+                if ui.small_button("×").clicked() {
+                    close_idx = Some(idx);
+                }
+            }
+            if let Some(i) = close_idx {
+                self.console.close_tab(i);
+            }
+            ui.separator();
+            ui.menu_button("+ ▾", |ui| {
+                if ui.button("🦀 DeDex CLI").clicked() {
+                    self.console.add_tab(TerminalKind::DedexCli);
+                    ui.close_menu();
+                }
+                if ui.button("⬛ Command Prompt (CMD)").clicked() {
+                    self.console.add_tab(TerminalKind::Cmd);
+                    ui.close_menu();
+                }
+                if ui.button("🔷 PowerShell").clicked() {
+                    self.console.add_tab(TerminalKind::PowerShell);
+                    ui.close_menu();
+                }
+                if ui.button("📱 ADB").clicked() {
+                    self.console.add_tab(TerminalKind::AdbShell);
+                    ui.close_menu();
+                }
+            });
+
+            // Window controls: [ 🗕 ] [ 🗖 ] [ ✖ ]
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("✖").on_hover_text("Close").clicked() {
+                    self.console.visible = false;
+                    self.console.maximized = false;
+                }
+                let max_icon = if self.console.maximized {
+                    "🗗"
+                } else {
+                    "🗖"
+                };
+                if ui
+                    .small_button(max_icon)
+                    .on_hover_text("Maximize / Restore")
+                    .clicked()
+                {
+                    self.console.maximized = !self.console.maximized;
+                }
+                if ui.small_button("🗕").on_hover_text("Minimize").clicked() {
+                    self.console.minimized = true;
+                    self.console.maximized = false;
+                }
+            });
+        });
+
+        ui.separator();
+        let mut run_cmd = false;
+        if let Some(tab) = self.console.tabs.get_mut(self.console.active_tab) {
+            let avail = ui.available_height() - 26.0;
+            egui::ScrollArea::vertical()
+                .max_height(avail.max(60.0))
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    ui.monospace(&tab.output);
+                });
+            ui.horizontal(|ui| {
+                ui.monospace(tab.kind.prompt());
+                let inp = ui.add(
+                    egui::TextEdit::singleline(&mut tab.input)
+                        .frame(false)
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(ui.available_width())
+                        .hint_text("Type command and press Enter..."),
+                );
+                if inp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    run_cmd = true;
+                    inp.request_focus();
+                }
+            });
+        }
+        if run_cmd {
+            self.console.run_active_command(&self.adb_path);
+        }
+    }
+}
+
+impl eframe::App for DedexApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.icon_tex.is_none() {
+            if let Ok(img) = image::load_from_memory(ICON_PNG) {
+                let rgba = img.to_rgba8();
+                let size = [rgba.width() as usize, rgba.height() as usize];
+                let color_img = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                self.icon_tex =
+                    Some(ctx.load_texture("dedex_icon", color_img, egui::TextureOptions::LINEAR));
+            }
+        }
+        if self.dark_mode {
+            ctx.set_visuals(egui::Visuals::dark());
+        } else {
+            ctx.set_visuals(egui::Visuals::light());
+        }
+
+        // Drag & Drop support
+        let dropped: Vec<String> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.as_ref().map(|p| p.display().to_string()))
+                .collect()
+        });
+        if let Some(first) = dropped.first() {
+            self.path_input = first.clone();
+            self.open_target();
+        }
+
+        // Global Shortcuts
+        let mut trigger_browse = false;
+        ctx.input(|i| {
+            if i.modifiers.ctrl && i.key_pressed(egui::Key::O) {
+                trigger_browse = true;
+            }
+            if i.modifiers.ctrl && i.key_pressed(egui::Key::P) {
+                self.focus_search_next = true;
+            }
+            if i.modifiers.ctrl && i.key_pressed(egui::Key::B) {
+                self.show_left_panel = !self.show_left_panel;
+            }
+            if i.modifiers.ctrl && i.key_pressed(egui::Key::I) {
+                self.show_right_panel = !self.show_right_panel;
+            }
+            if i.modifiers.ctrl && i.key_pressed(egui::Key::Backtick) {
+                self.console.visible = !self.console.visible;
+                self.console.minimized = false;
+            }
+            if i.modifiers.ctrl && i.key_pressed(egui::Key::T) {
+                self.dark_mode = !self.dark_mode;
+            }
+            if i.modifiers.ctrl && i.key_pressed(egui::Key::S) {
+                self.export_current_java();
+            }
+            if i.key_pressed(egui::Key::F1) {
+                self.active_dialog = ActiveDialog::Shortcuts;
+            }
+            if i.key_pressed(egui::Key::F5) {
+                self.reverify_selected_method();
+            }
+            if i.key_pressed(egui::Key::F6) {
+                self.micro_emulate_selected_method();
+            }
+        });
+        if trigger_browse {
+            if let Some(picked) = pick_android_file_windows() {
+                self.path_input = picked;
+                self.open_target();
+            }
+        }
+
+        // Top IDE Menu Bar + Quick Toolbar
+        egui::TopBottomPanel::top("top_menu_and_bar").show(ctx, |ui| {
+            egui::menu::bar(ui, |ui| {
+                ui.menu_button("📁 File", |ui| {
+                    if ui.button("📂 Open File Explorer... (Ctrl+O)").clicked() {
+                        if let Some(picked) = pick_android_file_windows() {
+                            self.path_input = picked;
+                            self.open_target();
+                        }
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    ui.menu_button("📥 Import", |ui| {
+                        if ui.button("📦 DeDex Project (.dedex.json)").clicked() {
+                            self.import_project_from_input();
+                            ui.close_menu();
+                        }
+                        if ui.button("🗺 ProGuard / R8 mapping.txt").clicked() {
+                            self.import_proguard_from_input();
+                            ui.close_menu();
+                        }
+                    });
+                    ui.menu_button("📤 Export", |ui| {
+                        if ui.button("📦 DeDex Project (.dedex.json)").clicked() {
+                            self.export_project_json();
+                            ui.close_menu();
+                        }
+                        if ui.button("🤖 Android Studio / Gradle Project").clicked() {
+                            self.export_android_studio_gradle();
+                            ui.close_menu();
+                        }
+                        if ui.button("☕ Current Class (.java) (Ctrl+S)").clicked() {
+                            self.export_current_java();
+                            ui.close_menu();
+                        }
+                        if ui.button("🛡 Security Audit Report (.json)").clicked() {
+                            self.export_security_report();
+                            ui.close_menu();
+                        }
+                    });
+                    ui.separator();
+                    if ui.button("❌ Close Package").clicked() {
+                        self.close_package();
+                        ui.close_menu();
+                    }
+                    if ui.button("🚪 Exit").clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                });
+
+                ui.menu_button("✏ Edit", |ui| {
+                    if ui.button("📋 Copy Recompilable Java").clicked() {
+                        if let Some(tab) = self.active_tab() {
+                            ctx.copy_text(tab.recompilable_java.clone());
+                            self.status_msg = "Copied Java unit to clipboard.".to_string();
+                        }
+                        ui.close_menu();
+                    }
+                    if ui.button("📋 Copy Smali").clicked() {
+                        if let Some(tab) = self.active_tab() {
+                            if let Some(m) = tab.decompiled.methods.get(tab.selected_method_idx) {
+                                ctx.copy_text(m.data.smali.clone());
+                                self.status_msg = "Copied Smali to clipboard.".to_string();
+                            }
+                        }
+                        ui.close_menu();
+                    }
+                    if ui.button("🧹 Clear Search").clicked() {
+                        self.search_query.clear();
+                        ui.close_menu();
+                    }
+                });
+
+                ui.menu_button("🔍 Search", |ui| {
+                    if ui.button("🔎 Fuzzy Class Search (Ctrl+P)").clicked() {
+                        self.focus_search_next = true;
+                        ui.close_menu();
+                    }
+                    if ui.button("🔗 Show JNI Xrefs").clicked() {
+                        self.show_right_panel = true;
+                        self.right_tab = RightTab::JniXrefs;
+                        ui.close_menu();
+                    }
+                });
+
+                ui.menu_button("👁 View", |ui| {
+                    if ui
+                        .checkbox(
+                            &mut self.show_left_panel,
+                            "📁 Project Explorer Panel (Ctrl+B)",
+                        )
+                        .clicked()
+                    {
+                        self.left_minimized = false;
+                        ui.close_menu();
+                    }
+                    if ui
+                        .checkbox(&mut self.show_right_panel, "🔬 Inspector Panel (Ctrl+I)")
+                        .clicked()
+                    {
+                        self.right_minimized = false;
+                        ui.close_menu();
+                    }
+                    if ui
+                        .checkbox(
+                            &mut self.console.visible,
+                            "💻 Terminal / Console Panel (Ctrl+`)",
+                        )
+                        .clicked()
+                    {
+                        self.console.minimized = false;
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui.button("🔄 Restore All Panels").clicked() {
+                        self.show_left_panel = true;
+                        self.left_minimized = false;
+                        self.left_maximized = false;
+                        self.show_right_panel = true;
+                        self.right_minimized = false;
+                        self.right_maximized = false;
+                        self.center_maximized = false;
+                        self.console.visible = true;
+                        self.console.minimized = false;
+                        self.console.maximized = false;
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui
+                        .checkbox(&mut self.dark_mode, "🌙 Dark Theme (Ctrl+T)")
+                        .clicked()
+                    {
+                        ui.close_menu();
+                    }
+                });
+
+                ui.menu_button("⚙ Settings", |ui| {
+                    if ui.button("🎛 Decompiler & Budget Settings...").clicked() {
+                        self.active_dialog = ActiveDialog::Settings;
+                        ui.close_menu();
+                    }
+                    if ui.button("📱 Android ADB & SDK Path...").clicked() {
+                        self.active_dialog = ActiveDialog::AdbSettings;
+                        ui.close_menu();
+                    }
+                });
+
+                ui.menu_button("📱 ADB", |ui| {
+                    if ui.button("📱 List ADB Devices (adb devices -l)").clicked() {
+                        self.run_adb_devices();
+                        ui.close_menu();
+                    }
+                    if ui.button("📲 Install Current APK via ADB").clicked() {
+                        self.run_adb_install();
+                        ui.close_menu();
+                    }
+                    if ui.button("📜 Fetch ADB Logcat").clicked() {
+                        self.run_adb_logcat();
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui.button("🔨 Compile Exported Gradle Project").clicked() {
+                        self.run_gradle_build();
+                        ui.close_menu();
+                    }
+                    if ui.button("⚙ Configure ADB Path...").clicked() {
+                        self.active_dialog = ActiveDialog::AdbSettings;
+                        ui.close_menu();
+                    }
+                });
+
+                ui.menu_button("💻 Terminal", |ui| {
+                    if ui.button("🦀 New DeDex CLI Tab").clicked() {
+                        self.console.add_tab(TerminalKind::DedexCli);
+                        ui.close_menu();
+                    }
+                    if ui.button("⬛ New CMD Tab").clicked() {
+                        self.console.add_tab(TerminalKind::Cmd);
+                        ui.close_menu();
+                    }
+                    if ui.button("🔷 New PowerShell Tab").clicked() {
+                        self.console.add_tab(TerminalKind::PowerShell);
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui.button("🔽 Toggle Console").clicked() {
+                        self.console.visible = !self.console.visible;
+                        ui.close_menu();
+                    }
+                });
+
+                ui.menu_button("🛠 Tools", |ui| {
+                    if ui.button("🛡 Run Security Audit Playbook").clicked() {
+                        self.show_right_panel = true;
+                        self.right_tab = RightTab::SecurityAudit;
+                        ui.close_menu();
+                    }
+                    if ui
+                        .button("📄 Inspect Manifest & Hybrid Frameworks")
+                        .clicked()
+                    {
+                        self.show_right_panel = true;
+                        self.right_tab = RightTab::ManifestAndHybrid;
+                        ui.close_menu();
+                    }
+                    if ui
+                        .button(format!("🧠 Failure Corpus ({} entries)", self.corpus_count))
+                        .clicked()
+                    {
+                        self.status_msg =
+                            format!("Failure Corpus has {} entries.", self.corpus_count);
+                        ui.close_menu();
+                    }
+                });
+
+                ui.menu_button("▶ Run", |ui| {
+                    if ui.button("🧪 Reverify Selected Method (F5)").clicked() {
+                        self.reverify_selected_method();
+                        ui.close_menu();
+                    }
+                    if ui.button("⚡ Micro-Emulate Method (F6)").clicked() {
+                        self.micro_emulate_selected_method();
+                        ui.close_menu();
+                    }
+                });
+
+                ui.menu_button("🔌 Plugins", |ui| {
+                    if ui.button("🤖 MCP Server & RAA Bridge Config...").clicked() {
+                        self.active_dialog = ActiveDialog::McpAndPlugins;
+                        ui.close_menu();
+                    }
+                });
+
+                ui.menu_button("❓ Help", |ui| {
+                    if ui.button("⌨ Keyboard Shortcuts (F1)").clicked() {
+                        self.active_dialog = ActiveDialog::Shortcuts;
+                        ui.close_menu();
+                    }
+                    if ui.button("📱 Supported Android Formats & OS").clicked() {
+                        self.active_dialog = ActiveDialog::SupportedFormats;
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui.button("ℹ About DeDex").clicked() {
+                        self.active_dialog = ActiveDialog::About;
+                        ui.close_menu();
+                    }
+                });
+            });
+
+            ui.separator();
+            ui.horizontal(|ui| {
+                if let Some(tex) = &self.icon_tex {
+                    ui.image((tex.id(), egui::vec2(20.0, 20.0)));
+                }
+                ui.strong("DeDex");
+                if ui.button("📂 Open").clicked() {
+                    if let Some(picked) = pick_android_file_windows() {
+                        self.path_input = picked;
+                        self.open_target();
+                    }
+                }
+                let file_label = if self.path_input.trim().is_empty() {
+                    "No file selected".to_string()
+                } else {
+                    self.path_input.clone()
+                };
+                ui.label("File:");
+                ui.strong(file_label);
+
+                ui.separator();
+                ui.label("Fuzzy Search:");
+                let search_resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.search_query)
+                        .desired_width(200.0)
+                        .hint_text("Ctrl+P to search classes..."),
+                );
+                if self.focus_search_next {
+                    search_resp.request_focus();
+                    self.focus_search_next = false;
+                }
+                if ui.button("🧪 Reverify (F5)").clicked() {
+                    self.reverify_selected_method();
+                }
+            });
+        });
+
+        // Bottom Status Bar (with one-click reopen buttons for any closed panel)
+        egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(&self.status_msg);
+                if !self.show_left_panel && ui.small_button("📁 +Project").clicked() {
+                    self.show_left_panel = true;
+                    self.left_minimized = false;
+                }
+                if !self.show_right_panel && ui.small_button("🔬 +Inspector").clicked() {
+                    self.show_right_panel = true;
+                    self.right_minimized = false;
+                }
+                if !self.console.visible && ui.small_button("💻 +Terminal").clicked() {
+                    self.console.visible = true;
+                    self.console.minimized = false;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label("F1: Shortcuts | F5: Reverify | Ctrl+`: Terminal | Ctrl+T: Theme");
+                });
+            });
+        });
+
+        // Multi-Tab Bottom Console (DeDex CLI, CMD, PowerShell, ADB) with Minimize / Maximize / Close
+        if self.console.visible && !self.center_maximized && !self.console.maximized {
+            if self.console.minimized {
+                egui::TopBottomPanel::bottom("console_minimized_bar").show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        let active_title = self
+                            .console
+                            .tabs
+                            .get(self.console.active_tab)
+                            .map(|t| t.title.as_str())
+                            .unwrap_or("Terminal");
+                        ui.label(format!("💻 {active_title} (minimized)"));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("✖").on_hover_text("Close").clicked() {
+                                self.console.visible = false;
+                            }
+                            if ui.small_button("🗖").on_hover_text("Maximize").clicked() {
+                                self.console.minimized = false;
+                                self.console.maximized = true;
+                            }
+                            if ui.small_button("🔼").on_hover_text("Restore").clicked() {
+                                self.console.minimized = false;
+                            }
+                        });
+                    });
+                });
+            } else {
+                let max_drag_h = (ctx.screen_rect().height() * 0.85).max(260.0);
+                self.console.height = self.console.height.clamp(90.0, max_drag_h);
+                egui::TopBottomPanel::bottom("console_panel")
+                    .resizable(false)
+                    .exact_height(self.console.height)
+                    .show(ctx, |ui| {
+                        let panel_bottom = ui.max_rect().bottom();
+                        // Explicit top drag-splitter handle tracked directly by pointer Y
+                        let (drag_rect, drag_resp) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), 8.0),
+                            egui::Sense::click_and_drag(),
+                        );
+                        if drag_resp.hovered() || drag_resp.dragged() {
+                            ctx.set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                        }
+                        if drag_resp.dragged() {
+                            if let Some(pos) = ctx.pointer_interact_pos() {
+                                self.console.height =
+                                    (panel_bottom - pos.y).clamp(90.0, max_drag_h);
+                            }
+                        }
+                        ui.painter().line_segment(
+                            [drag_rect.left_center(), drag_rect.right_center()],
+                            egui::Stroke::new(
+                                if drag_resp.hovered() || drag_resp.dragged() {
+                                    2.5_f32
+                                } else {
+                                    1.0_f32
+                                },
+                                if drag_resp.hovered() || drag_resp.dragged() {
+                                    egui::Color32::from_rgb(0, 122, 204)
+                                } else {
+                                    egui::Color32::from_gray(85)
+                                },
+                            ),
+                        );
+                        self.render_console_contents(ui);
+                    });
+            }
+        }
+
+        // Left Panel: Project Explorer + Classes (with Minimize / Maximize / Close)
+        if self.show_left_panel && !self.center_maximized {
+            let left_w = if self.left_maximized {
+                900.0
+            } else if self.left_minimized {
+                36.0
+            } else {
+                290.0
+            };
+            egui::SidePanel::left("left_explorer")
+                .resizable(!self.left_minimized)
+                .default_width(left_w)
+                .show(ctx, |ui| {
+                    if self.left_minimized {
+                        if ui
+                            .small_button("▶")
+                            .on_hover_text("Restore Project Explorer")
+                            .clicked()
+                        {
+                            self.left_minimized = false;
+                        }
+                        if ui.small_button("🗖").on_hover_text("Maximize").clicked() {
+                            self.left_minimized = false;
+                            self.left_maximized = true;
+                        }
+                        if ui.small_button("✖").on_hover_text("Close").clicked() {
+                            self.show_left_panel = false;
+                        }
+                        return;
+                    }
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(
+                            &mut self.left_tab,
+                            LeftTab::ProjectExplorer,
+                            "📁 Project",
+                        );
+                        ui.selectable_value(
+                            &mut self.left_tab,
+                            LeftTab::Classes,
+                            format!("🌳 Classes ({})", self.classes.len()),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("✖").on_hover_text("Close").clicked() {
+                                self.show_left_panel = false;
+                            }
+                            let max_lbl = if self.left_maximized { "🗗" } else { "🗖" };
+                            if ui
+                                .small_button(max_lbl)
+                                .on_hover_text("Maximize / Restore")
+                                .clicked()
+                            {
+                                self.left_maximized = !self.left_maximized;
+                            }
+                            if ui.small_button("🗕").on_hover_text("Minimize").clicked() {
+                                self.left_minimized = true;
+                                self.left_maximized = false;
+                            }
+                        });
+                    });
+                    ui.separator();
+
+                    match self.left_tab {
+                        LeftTab::ProjectExplorer => {
+                            egui::ScrollArea::vertical().show(ui, |ui| {
+                                if self.archive_files.is_empty() {
+                                    ui.label("No package loaded.");
+                                } else {
+                                    ui.strong(format!(
+                                        "Package Files ({}):",
+                                        self.archive_files.len()
+                                    ));
+                                    for f in self.archive_files.iter().take(400) {
+                                        ui.label(format!("📄 {f}"));
+                                    }
+                                }
+                            });
+                        }
+                        LeftTab::Classes => {
+                            let mut clicked = None;
+                            egui::ScrollArea::vertical().show(ui, |ui| {
+                                if self.search_query.trim().is_empty() {
+                                    for cls in self.classes.iter().take(500) {
+                                        let selected =
+                                            self.selected_class.as_deref() == Some(cls.as_str());
+                                        if ui.selectable_label(selected, cls).clicked() {
+                                            clicked = Some(cls.clone());
+                                        }
+                                    }
+                                } else {
+                                    for hit in
+                                        self.symbol_index.fuzzy_search(&self.search_query, 200)
+                                    {
+                                        let selected = self.selected_class.as_deref()
+                                            == Some(hit.text.as_str());
+                                        if ui.selectable_label(selected, &hit.text).clicked() {
+                                            clicked = Some(hit.text.clone());
+                                        }
+                                    }
+                                }
+                            });
+                            if let Some(c) = clicked {
+                                self.select_class(&c);
+                            }
+                        }
+                    }
+                });
+        }
+
+        // Right Inspector Panel (with Minimize / Maximize / Close)
+        if self.show_right_panel && !self.center_maximized {
+            let right_w = if self.right_maximized {
+                900.0
+            } else if self.right_minimized {
+                36.0
+            } else {
+                400.0
+            };
+            egui::SidePanel::right("inspector")
+                .resizable(!self.right_minimized)
+                .default_width(right_w)
+                .show(ctx, |ui| {
+                    if self.right_minimized {
+                        if ui.small_button("◀").on_hover_text("Restore Inspector").clicked() {
+                            self.right_minimized = false;
+                        }
+                        if ui.small_button("🗖").on_hover_text("Maximize").clicked() {
+                            self.right_minimized = false;
+                            self.right_maximized = true;
+                        }
+                        if ui.small_button("✖").on_hover_text("Close").clicked() {
+                            self.show_right_panel = false;
+                        }
+                        return;
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.selectable_value(&mut self.right_tab, RightTab::SmaliAndCfg, "Smali / CFG");
+                        ui.selectable_value(&mut self.right_tab, RightTab::JniXrefs, "JNI Xrefs");
+                        ui.selectable_value(&mut self.right_tab, RightTab::ManifestAndHybrid, "Manifest");
+                        ui.selectable_value(&mut self.right_tab, RightTab::SecurityAudit, "Security");
+                        ui.selectable_value(&mut self.right_tab, RightTab::Reverification, "Reverify");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("✖").on_hover_text("Close").clicked() {
+                                self.show_right_panel = false;
+                            }
+                            let max_lbl = if self.right_maximized { "🗗" } else { "🗖" };
+                            if ui.small_button(max_lbl).on_hover_text("Maximize / Restore").clicked() {
+                                self.right_maximized = !self.right_maximized;
+                            }
+                            if ui.small_button("🗕").on_hover_text("Minimize").clicked() {
+                                self.right_minimized = true;
+                                self.right_maximized = false;
+                            }
+                        });
+                    });
+                    ui.separator();
+                    egui::ScrollArea::vertical().show(ui, |ui| match self.right_tab {
+                        RightTab::SmaliAndCfg => {
+                            if let Some(tab) = self.active_tab() {
+                                if let Some(m) = tab.decompiled.methods.get(tab.selected_method_idx) {
+                                    let job = highlight_code(&m.data.smali, self.dark_mode);
+                                    ui.label(job);
+                                    if let Some(dot) = &m.data.dot_cfg {
+                                        ui.separator();
+                                        ui.label("CFG (.dot):");
+                                        ui.monospace(dot);
+                                    }
+                                }
+                            }
+                        }
+                        RightTab::JniXrefs => {
+                            for x in &self.jni_xrefs {
+                                ui.label(format!("{}::{} -> {:?}", x.java_class, x.method_name, x.binding_kind));
+                                ui.monospace(&x.c_signature);
+                                ui.separator();
+                            }
+                        }
+                        RightTab::ManifestAndHybrid => {
+                            if let Some(mf) = &self.manifest {
+                                ui.strong(format!("Package: {}", mf.package_name));
+                                ui.label(format!("Permissions: {}", mf.permissions.len()));
+                                ui.label(format!("Activities: {}", mf.activities.len()));
+                                ui.separator();
+                                ui.monospace(&mf.xml_text);
+                            } else {
+                                ui.label("No manifest decoded.");
+                            }
+                        }
+                        RightTab::SecurityAudit => {
+                            for f in &self.findings {
+                                ui.strong(format!("[{:?}] {} ({})", f.severity, f.title, f.rule_id));
+                                ui.label(&f.evidence);
+                                ui.separator();
+                            }
+                        }
+                        RightTab::Reverification => {
+                            if let Some(rev) = &self.last_reverify {
+                                ui.strong(format!("Method: {}", rev.method_name));
+                                ui.label(format!("Status: {:?} | Seeds Run: {}", rev.status, rev.tests_run));
+                                ui.label(format!("Divergences: {}", rev.divergences.len()));
+                            } else {
+                                ui.label("Select a method and press F5 (or click Reverify) to run differential Bytecode vs SSA IR equivalence.");
+                            }
+                        }
+                    });
+                });
+        }
+
+        // Center Panel: either Maximized Console or Multi-Tab Decompiled Code Editor
+        egui::CentralPanel::default().show(ctx, |ui| {
+            if self.console.visible && self.console.maximized && !self.center_maximized {
+                self.render_console_contents(ui);
+                return;
+            }
+            ui.horizontal(|ui| {
+                // Multi-file editor tabs
+                let mut close_tab_idx = None;
+                for (t_idx, tab) in self.open_tabs.iter().enumerate() {
+                    let is_active = self.active_center_tab == t_idx;
+                    if ui
+                        .selectable_label(is_active, format!("☕ {}", tab.short_name))
+                        .clicked()
+                    {
+                        self.active_center_tab = t_idx;
+                        self.selected_class = Some(tab.descriptor.clone());
+                    }
+                    if ui.small_button("×").clicked() {
+                        close_tab_idx = Some(t_idx);
+                    }
+                }
+                if let Some(rm_idx) = close_tab_idx {
+                    self.open_tabs.remove(rm_idx);
+                    if self.active_center_tab >= self.open_tabs.len() {
+                        self.active_center_tab = self.open_tabs.len().saturating_sub(1);
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let max_lbl = if self.center_maximized { "🗗 Restore" } else { "🗖 Maximize" };
+                    if ui.small_button(max_lbl).clicked() {
+                        self.center_maximized = !self.center_maximized;
+                    }
+                });
+            });
+            ui.separator();
+
+            let dark_mode = self.dark_mode;
+            if let Some(tab) = self.open_tabs.get_mut(self.active_center_tab) {
+                ui.heading(&tab.decompiled.java_name);
+                ui.horizontal_wrapped(|ui| {
+                    for (idx, m) in tab.decompiled.methods.iter().enumerate() {
+                        let badge = StatusBadge::from_status(m.tier_used, m.verification_status);
+                        let (b_txt, b_col) = badge.label_and_color();
+                        let label = format!("{} [{}]", m.data.name, b_txt);
+                        if ui
+                            .selectable_label(
+                                tab.selected_method_idx == idx,
+                                egui::RichText::new(label).color(b_col),
+                            )
+                            .clicked()
+                        {
+                            tab.selected_method_idx = idx;
+                        }
+                    }
+                });
+                ui.separator();
+                if let Some(m) = tab.decompiled.methods.get(tab.selected_method_idx) {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        let job = highlight_code(&m.data.code, dark_mode);
+                        ui.label(job);
+                    });
+                }
+            } else {
+                ui.centered_and_justified(|ui| {
+                    ui.label("Click '📂 Open' (or drag & drop an APK/AAB/DEX/SO), then select classes from the left panel to open multiple tabs.");
+                });
+            }
+        });
+
+        show_dialog(
+            ctx,
+            &mut self.active_dialog,
+            &mut self.max_insns,
+            &mut self.max_blocks,
+            &mut self.dark_mode,
+            &mut self.adb_path,
+            &mut self.dialog_maximized,
+            &mut self.status_msg,
+            self.icon_tex.as_ref(),
+        );
+    }
+}
+
+fn load_app_icon() -> Option<egui::IconData> {
+    let img = image::load_from_memory(ICON_PNG).ok()?.to_rgba8();
+    let (width, height) = img.dimensions();
+    Some(egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    })
+}
+
+fn main() -> eframe::Result<()> {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1440.0, 900.0])
+        .with_drag_and_drop(true)
+        .with_minimize_button(true)
+        .with_maximize_button(true)
+        .with_close_button(true)
+        .with_title("DeDex — Pure-Rust Android Decompiler");
+    if let Some(icon) = load_app_icon() {
+        viewport = viewport.with_icon(Arc::new(icon));
+    }
+
+    let options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "DeDex",
+        options,
+        Box::new(|_cc| Ok(Box::new(DedexApp::default()))),
+    )
+}

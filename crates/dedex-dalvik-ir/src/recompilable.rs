@@ -1,0 +1,72 @@
+//! Recompilable Java compilation-unit emitter for round-trip verification.
+
+use dedex_core::TypeDescriptor;
+use dedex_dex::{ClassOutline, DexFile};
+
+use crate::cascade::DecompiledClass;
+
+/// Emits a complete, syntactically valid `.java` compilation unit for a `DecompiledClass`.
+pub fn emit_recompilable_java_unit(
+    dex: &DexFile<'_>,
+    outline: &ClassOutline,
+    cls: &DecompiledClass,
+) -> String {
+    let mut out = String::new();
+    let full_name = cls.java_name.replace('$', "_");
+    if let Some((pkg, _)) = full_name.rsplit_once('.') {
+        out.push_str(&format!("package {pkg};\n\n"));
+    }
+
+    let simple_name = full_name.rsplit('.').next().unwrap_or(&full_name);
+    let mods = outline.access_flags.to_java_modifiers(false);
+    let kind_kw = if outline.access_flags.has(dedex_core::AccessFlags::INTERFACE) {
+        "interface"
+    } else {
+        "class"
+    };
+
+    if mods.is_empty() {
+        out.push_str(&format!("{kind_kw} {simple_name}"));
+    } else {
+        out.push_str(&format!("{mods} {kind_kw} {simple_name}"));
+    }
+
+    if let Some(ref sup) = outline.superclass {
+        if sup != "Ljava/lang/Object;" {
+            if let Some(td) = TypeDescriptor::parse(sup) {
+                out.push_str(&format!(" extends {}", td.to_java_name()));
+            }
+        }
+    }
+    out.push_str(" {\n");
+
+    for f in outline
+        .static_fields
+        .iter()
+        .chain(outline.instance_fields.iter())
+    {
+        if let Ok(fref) = dex.field_ref(f.field_idx) {
+            let f_mods = f.access_flags.to_java_modifiers(false);
+            let f_ty = TypeDescriptor::parse(&fref.type_desc)
+                .map(|t| t.to_java_name())
+                .unwrap_or_else(|| "Object".to_string());
+            if f_mods.is_empty() {
+                out.push_str(&format!("    {f_ty} {};\n", fref.name));
+            } else {
+                out.push_str(&format!("    {f_mods} {f_ty} {};\n", fref.name));
+            }
+        }
+    }
+
+    for m in &cls.methods {
+        out.push('\n');
+        for line in m.data.code.lines() {
+            out.push_str("    ");
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+
+    out.push_str("}\n");
+    out
+}

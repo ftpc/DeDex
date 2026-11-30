@@ -1,0 +1,19 @@
+[package]
+name = "dedex-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dedex-core = { workspace = true }
+dedex-container = { workspace = true }
+dedex-dex = { workspace = true }
+dedex-dalvik-ir = { workspace = true }
+dedex-hybrid = { workspace = true }
+dedex-native = { workspace = true }
+dedex-verify = { workspace = true }
+dedex-learn = { workspace = true }
+serde = { workspace = true }
+
+[lints]
+workspace = true
