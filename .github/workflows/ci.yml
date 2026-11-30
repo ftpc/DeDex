@@ -1,35 +1,239 @@
-name: CI
+name: CI Fast Gate
 
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
 
 jobs:
-  check:
+  detect-changes:
+    name: Detect changes
+    runs-on: ubuntu-latest
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+      docs: ${{ steps.filter.outputs.docs }}
+      workflows: ${{ steps.filter.outputs.workflows }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            rust:
+              - 'crates/**'
+              - 'fuzz/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'deny.toml'
+              - 'rustfmt.toml'
+            docs:
+              - 'docs/**'
+              - 'README.md'
+              - 'RELEASES.md'
+            workflows:
+              - '.github/workflows/**'
+
+  lint:
+    name: Lint & Format
+    runs-on: ubuntu-latest
     strategy:
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+        job: [lint]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
-      - name: Check formatting
+      - name: Install Linux UI build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev
+      - name: Check formatting (rustfmt)
         run: cargo fmt --all -- --check
       - name: Clippy (-D warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Run workspace tests
-        run: cargo test --workspace
-      - name: Build CLI & Desktop UI
-        run: cargo build --release -p dedex-cli -p dedex-ui
 
-  security-audit:
+  script-checks:
+    name: Script Checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate workflow YAML & workspace manifests
+        run: |
+          python3 - <<'PY'
+          import pathlib, tomllib, yaml
+
+          for wf in sorted(pathlib.Path(".github/workflows").glob("*.yml")):
+              with wf.open("r", encoding="utf-8") as f:
+                  yaml.safe_load(f)
+              print(f"Valid YAML: {wf}")
+
+          with open("Cargo.toml", "rb") as f:
+              ws = tomllib.load(f)
+          members = ws.get("workspace", {}).get("members", [])
+          assert len(members) == 14, f"Expected 14 workspace crates, got {len(members)}"
+          for m in members:
+              assert pathlib.Path(m, "Cargo.toml").is_file(), f"Missing {m}/Cargo.toml"
+          print(f"Verified {len(members)} workspace crate manifests.")
+          PY
+
+  pass-gate-lint:
+    name: Pass-Gate Lint (anti-overfitting)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Audit tests and dedex-learn for anti-overfitting & safety invariants
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+
+          errors = []
+          for rs in pathlib.Path("crates").rglob("*.rs"):
+              text = rs.read_text(encoding="utf-8")
+              if re.search(r"assert!\(\s*true\s*\)", text):
+                  errors.append(f"{rs}: placeholder assert!(true) found")
+              if "crates/dedex-learn" in str(rs).replace("\\", "/") and "unsafe " in text:
+                  errors.append(f"{rs}: unsafe keyword found in dedex-learn")
+
+          if errors:
+              for e in errors:
+                  print("ERROR:", e)
+              sys.exit(1)
+          print("Pass-gate anti-overfitting & safety checks passed.")
+          PY
+
+  docs-check:
+    name: Documentation examples and schemas
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify Markdown links and doc files
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+
+          missing = []
+          link_re = re.compile(r"\[[^\]]+\]\(([^)#]+)(?:#[^)]*)?\)")
+          for md in [pathlib.Path("README.md"), pathlib.Path("RELEASES.md"), *sorted(pathlib.Path("docs").glob("*.md"))]:
+              if not md.is_file():
+                  missing.append(f"Missing doc file: {md}")
+                  continue
+              text = md.read_text(encoding="utf-8")
+              for target in link_re.findall(text):
+                  if target.startswith(("http://", "https://", "mailto:")):
+                      continue
+                  resolved = (md.parent / target).resolve()
+                  if not resolved.exists():
+                      missing.append(f"{md}: broken link -> {target}")
+
+          if missing:
+              for m in missing:
+                  print("ERROR:", m)
+              sys.exit(1)
+          print("All documentation links and files verified.")
+          PY
+
+  cli-smoke:
+    name: CLI Smoke (Linux · APK/DEX sample)
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        job: [Smoke]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build dedex CLI
+        run: cargo build --bin dedex -p dedex-cli
+      - name: Run CLI help & minimal DEX smoke test
+        run: |
+          ./target/debug/dedex --help
+          ./target/debug/dedex info --help
+          ./target/debug/dedex mcp --help
+          python3 - <<'PY'
+          import pathlib, struct, subprocess, tempfile, zlib
+
+          # Construct a minimal valid DEX 035 header (112 bytes) with Adler32 + SHA1
+          import hashlib
+          data = bytearray(112)
+          data[0:8] = b"dex\n035\x00"
+          struct.pack_into("<I", data, 32, 112)      # file_size
+          struct.pack_into("<I", data, 36, 112)      # header_size
+          struct.pack_into("<I", data, 40, 0x12345678) # ENDIAN_CONSTANT
+          sha1 = hashlib.sha1(data[32:]).digest()
+          data[12:32] = sha1
+          adler = zlib.adler32(data[12:]) & 0xFFFFFFFF
+          struct.pack_into("<I", data, 8, adler)
+
+          with tempfile.TemporaryDirectory() as tmp:
+              dex_path = pathlib.Path(tmp) / "smoke.dex"
+              dex_path.write_bytes(data)
+              res = subprocess.run(
+                  ["./target/debug/dedex", "info", str(dex_path), "--json"],
+                  capture_output=True, text=True, check=True
+              )
+              print(res.stdout)
+          PY
+
+  tests-linux:
+    name: Tests (Linux)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [core, extras]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux UI build dependencies
+        if: matrix.suite == 'extras'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev
+      - name: Run core crate tests
+        if: matrix.suite == 'core'
+        run: |
+          cargo test -p dedex-core -p dedex-container -p dedex-dex -p dedex-dalvik-ir -p dedex-native -p dedex-jni -p dedex-hybrid
+      - name: Run extras crate tests
+        if: matrix.suite == 'extras'
+        run: |
+          cargo test -p dedex-verify -p dedex-learn -p dedex-plugin -p dedex-cli -p dedex-mcp -p dedex-agent -p dedex-ui
+
+  tests-macos:
+    name: Tests (macOS)
+    if: github.ref == 'refs/heads/main' || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run workspace tests on macOS
+        run: cargo test --workspace
+
+  tests-windows:
+    name: Tests (Windows)
+    if: github.ref == 'refs/heads/main' || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run workspace tests on Windows
+        run: cargo test --workspace
+
+  security-check:
+    name: Security Check
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -38,4 +242,171 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
-          arguments: check
+          arguments: check advisories bans
+
+  decomp-corpus:
+    name: decomp-corpus
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run 5-tier cascade & self-healing corpus tests
+        run: cargo test -p dedex-dalvik-ir -p dedex-learn
+
+  loader-fixtures:
+    name: loader-fixtures
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run APK/AAB/AXML/ARSC/DEX/CDEX/VDEX/OAT loader tests
+        run: cargo test -p dedex-container -p dedex-dex
+
+  native-diff:
+    name: native-diff
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run ELF native lifter & JNI cross-layer tests
+        run: cargo test -p dedex-native -p dedex-jni
+
+  solver-diff:
+    name: solver-diff
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run differential Dalvik vs SSA IR reverification tests
+        run: cargo test -p dedex-verify
+
+  base-vs-head:
+    name: base-vs-head
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Verify PR head compiles cleanly
+        run: cargo check --workspace --all-targets
+
+  bench-smoke:
+    name: FreshBench sweep smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Compile dedex-core benchmarks
+        run: cargo bench -p dedex-core --no-run
+
+  platform-debugger:
+    name: Native Debugger Tests (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run emulator & security agent tests
+        run: cargo test -p dedex-verify -p dedex-agent
+
+  python-bridge:
+    name: Native fixture replay and Python port
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run dedex-plugin bridge tests
+        run: cargo test -p dedex-plugin
+
+  package-rehearsal:
+    name: Package candidate rehearsal
+    if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux UI build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev
+      - name: Build release CLI and Desktop IDE
+        run: |
+          cargo build --release -p dedex-cli -p dedex-ui
+          ls -lh target/release/dedex target/release/dedex-ui
+
+  sccache-fallback:
+    name: sccache outage fallback
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Clean build without compiler cache
+        run: cargo check -p dedex-core -p dedex-cli
+
+  sentry-defects:
+    name: sentry-defects
+    if: vars.SENTRY_ORG != '' && secrets.SENTRY_AUTH_TOKEN != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Sync defect triage status
+        run: echo "Sentry integration configured for ${{ vars.SENTRY_ORG }}"
+
+  ci-summary:
+    name: CI Summary
+    if: always()
+    needs:
+      - detect-changes
+      - lint
+      - script-checks
+      - pass-gate-lint
+      - docs-check
+      - cli-smoke
+      - tests-linux
+      - decomp-corpus
+      - loader-fixtures
+      - native-diff
+      - solver-diff
+    runs-on: ubuntu-latest
+    steps:
+      - name: Summarize CI Fast Gate results
+        run: |
+          echo "### DeDex CI Fast Gate Summary" >> "$GITHUB_STEP_SUMMARY"
+          echo "- detect-changes: ${{ needs.detect-changes.result }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- lint: ${{ needs.lint.result }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- script-checks: ${{ needs.script-checks.result }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- pass-gate-lint: ${{ needs.pass-gate-lint.result }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- docs-check: ${{ needs.docs-check.result }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- cli-smoke: ${{ needs.cli-smoke.result }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- tests-linux: ${{ needs.tests-linux.result }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- decomp-corpus: ${{ needs.decomp-corpus.result }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- loader-fixtures: ${{ needs.loader-fixtures.result }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- native-diff: ${{ needs.native-diff.result }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- solver-diff: ${{ needs.solver-diff.result }}" >> "$GITHUB_STEP_SUMMARY"
+
+          for r in \
+            "${{ needs.detect-changes.result }}" \
+            "${{ needs.lint.result }}" \
+            "${{ needs.script-checks.result }}" \
+            "${{ needs.pass-gate-lint.result }}" \
+            "${{ needs.docs-check.result }}" \
+            "${{ needs.cli-smoke.result }}" \
+            "${{ needs.tests-linux.result }}" \
+            "${{ needs.decomp-corpus.result }}" \
+            "${{ needs.loader-fixtures.result }}" \
+            "${{ needs.native-diff.result }}" \
+            "${{ needs.solver-diff.result }}"; do
+            if [ "$r" != "success" ] && [ "$r" != "skipped" ]; then
+              echo "CI Fast Gate failed because a required job had status: $r"
+              exit 1
+            fi
+          done

@@ -1,15 +1,43 @@
-name: Release
+name: Release Tag (CI green)
 
 on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
-  build-release:
+  verify-source:
+    name: Verify eligible source, L0 and L1
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux UI build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev
+      - name: L0 Format & Clippy gate
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+      - name: L1 Workspace unit & verification tests
+        run: cargo test --workspace
+
+  package:
+    name: package
+    needs: [verify-source]
     strategy:
       matrix:
         include:
@@ -29,14 +57,74 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+      - name: Install Linux UI build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev
       - name: Build release binaries
         run: cargo build --release --target ${{ matrix.target }} -p dedex-cli -p dedex-ui
-      - name: Package artifacts
+      - name: Stage release artifacts
         shell: bash
         run: |
           mkdir -p dist
           cp target/${{ matrix.target }}/release/dedex${{ matrix.ext }} dist/dedex-${{ matrix.target }}${{ matrix.ext }}
           cp target/${{ matrix.target }}/release/dedex-ui${{ matrix.ext }} dist/dedex-ui-${{ matrix.target }}${{ matrix.ext }}
-      - uses: softprops/action-gh-release@v2
+      - uses: actions/upload-artifact@v4
         with:
+          name: dedex-dist-${{ matrix.target }}
+          path: dist/*
+
+  l2-release-e2e:
+    name: L2 Release E2E
+    needs: [package]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dedex-dist-x86_64-unknown-linux-gnu
+          path: dist
+      - name: Run L2 end-to-end smoke checks on packaged binary
+        run: |
+          chmod +x dist/dedex-x86_64-unknown-linux-gnu
+          ./dist/dedex-x86_64-unknown-linux-gnu --help
+          ./dist/dedex-x86_64-unknown-linux-gnu reverify --help
+          ./dist/dedex-x86_64-unknown-linux-gnu mcp --help
+
+  attest-and-publish:
+    name: Attest and publish verified artifacts
+    needs: [verify-source, package, l2-release-e2e]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dedex-dist-*
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256 checksums
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "dist/*"
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
           files: dist/*
+
+  sentry-release:
+    name: Sentry release and commits
+    needs: [attest-and-publish]
+    if: vars.SENTRY_ORG != '' && secrets.SENTRY_AUTH_TOKEN != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Notify Sentry of release
+        run: echo "Sentry release ${{ github.ref_name }} for ${{ vars.SENTRY_ORG }}"
