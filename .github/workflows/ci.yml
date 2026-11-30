@@ -238,10 +238,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@cargo-deny
-      - name: Run cargo-deny bans (workspace) & advisories (CLI/core)
-        run: |
-          cargo deny check bans
-          cargo deny --manifest-path crates/dedex-cli/Cargo.toml --exclude-dev check advisories
+      - name: Run cargo-deny advisories & bans
+        run: cargo deny check advisories bans
 
   decomp-corpus:
     name: decomp-corpus

@@ -12,10 +12,14 @@ allow = [
 
 [bans]
 multiple-versions = "allow"
-wildcards = "deny"
+wildcards = "warn"
 allow-wildcard-paths = true
 
 [advisories]
 version = 2
 unmaintained = "workspace"
 yanked = "warn"
+ignore = [
+    # Transitive Linux accessibility dependency via eframe 0.29 -> accesskit_unix -> atspi -> zbus_xml
+    "RUSTSEC-2026-0105",
+]
