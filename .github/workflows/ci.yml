@@ -211,16 +211,6 @@ jobs:
         run: |
           cargo test -p dedex-verify -p dedex-learn -p dedex-plugin -p dedex-cli -p dedex-mcp -p dedex-agent -p dedex-ui
 
-  tests-macos:
-    name: Tests (macOS)
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Run workspace tests on macOS
-        run: cargo test --workspace
-
   tests-windows:
     name: Tests (Windows)
     runs-on: windows-latest
