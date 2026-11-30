@@ -236,9 +236,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: EmbarkStudios/cargo-deny-action@v2
-        with:
-          arguments: advisories bans
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@cargo-deny
+      - name: Run cargo-deny advisories & bans
+        run: cargo deny check advisories bans
 
   decomp-corpus:
     name: decomp-corpus
