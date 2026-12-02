@@ -360,6 +360,8 @@ pub struct DedexApp {
     bg_tx: mpsc::Sender<(String, String)>,
     bg_rx: mpsc::Receiver<(String, String)>,
     bg_pending: usize,
+    active_bg_title: String,
+    status_progress: Option<(f32, String)>,
     prog_tx: mpsc::Sender<ProgressMsg>,
     prog_rx: mpsc::Receiver<ProgressMsg>,
     pkg_tx: mpsc::Sender<Result<LoadedPackagePayload, String>>,
@@ -426,6 +428,8 @@ impl Default for DedexApp {
             bg_tx,
             bg_rx,
             bg_pending: 0,
+            active_bg_title: String::new(),
+            status_progress: None,
             prog_tx,
             prog_rx,
             pkg_tx,
@@ -921,30 +925,58 @@ impl DedexApp {
 
         let out_root = Path::new("dedex_out").join(safe_stem);
         let budget = self.current_budget();
-        match decompile_whole_package(
-            &out_root,
-            self.manifest.as_ref(),
-            &self.hybrid,
-            &self.loaded_dex_buffers,
-            &self.loaded_so_buffers,
-            &self.jni_xrefs,
-            &budget,
-        ) {
-            Ok(stats) => {
-                self.status_msg = format!(
-                    "Decompiled whole package to {}: {} Java classes, {} Smali units, {} native .so libs",
-                    out_root.display(),
-                    stats.classes_written,
-                    stats.smali_written,
-                    stats.native_libs_written
-                );
-                self.console
-                    .log_to_console("Decompile All", &self.status_msg);
+        let manifest = self.manifest.clone();
+        let hybrid = self.hybrid.clone();
+        let dex_buffers = self.loaded_dex_buffers.clone();
+        let so_buffers = self.loaded_so_buffers.clone();
+        let jni_xrefs = self.jni_xrefs.clone();
+        let tx = self.prog_tx.clone();
+        self.status_progress = Some((0.15, "Decompiling package...".to_string()));
+        self.status_msg = format!("Decompiling whole package to {}...", out_root.display());
+        std::thread::spawn(move || {
+            let _ = tx.send(ProgressMsg::Update {
+                tool_id: "__status__".to_string(),
+                progress: 0.35,
+                status: format!(
+                    "Decompiling {} DEX & {} .so...",
+                    dex_buffers.len(),
+                    so_buffers.len()
+                ),
+            });
+            match decompile_whole_package(
+                &out_root,
+                manifest.as_ref(),
+                &hybrid,
+                &dex_buffers,
+                &so_buffers,
+                &jni_xrefs,
+                &budget,
+            ) {
+                Ok(stats) => {
+                    let msg = format!(
+                        "Decompiled whole package to {}: {} Java classes, {} Smali units, {} native .so libs",
+                        out_root.display(),
+                        stats.classes_written,
+                        stats.smali_written,
+                        stats.native_libs_written
+                    );
+                    let _ = tx.send(ProgressMsg::Finished {
+                        tool_id: "__status__".to_string(),
+                        title: "Decompile Whole Package".to_string(),
+                        output: msg,
+                        success: true,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(ProgressMsg::Finished {
+                        tool_id: "__status__".to_string(),
+                        title: "Decompile Whole Package".to_string(),
+                        output: format!("Whole package decompile failed: {e}"),
+                        success: false,
+                    });
+                }
             }
-            Err(e) => {
-                self.status_msg = format!("Whole package decompile failed: {e}");
-            }
-        }
+        });
     }
 
     fn decompile_active_file(&mut self) {
@@ -1312,6 +1344,7 @@ impl DedexApp {
         timeout_secs: u64,
     ) {
         self.bg_pending += 1;
+        self.active_bg_title = title.to_string();
         self.status_msg = format!("Running {title}...");
         spawn_shell_task(
             self.bg_tx.clone(),
@@ -2266,15 +2299,19 @@ impl eframe::App for DedexApp {
                     progress,
                     status,
                 } => {
-                    self.tool_downloads.insert(
-                        tool_id,
-                        ToolDownloadState {
-                            progress,
-                            status,
-                            active: true,
-                            failed: false,
-                        },
-                    );
+                    if tool_id == "__status__" {
+                        self.status_progress = Some((progress, status));
+                    } else {
+                        self.tool_downloads.insert(
+                            tool_id,
+                            ToolDownloadState {
+                                progress,
+                                status,
+                                active: true,
+                                failed: false,
+                            },
+                        );
+                    }
                 }
                 ProgressMsg::Finished {
                     tool_id,
@@ -2283,7 +2320,10 @@ impl eframe::App for DedexApp {
                     success,
                 } => {
                     self.console.log_to_console(&title, &output);
-                    if success {
+                    if tool_id == "__status__" {
+                        self.status_progress = None;
+                        self.status_msg = output;
+                    } else if success {
                         self.tool_downloads.insert(
                             tool_id,
                             ToolDownloadState {
@@ -2309,7 +2349,10 @@ impl eframe::App for DedexApp {
                 }
             }
         }
-        if self.bg_pending > 0 || self.tool_downloads.values().any(|s| s.active) {
+        if self.bg_pending > 0
+            || self.status_progress.is_some()
+            || self.tool_downloads.values().any(|s| s.active)
+        {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
         if self.icon_tex.is_none() {
@@ -2785,7 +2828,42 @@ impl eframe::App for DedexApp {
                     self.console.minimized = false;
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label("F1: Shortcuts | F5: Reverify | Ctrl+`: Terminal | Ctrl+T: Theme");
+                    let active_prog: Option<(f32, String, bool)> =
+                        if let Some((p, lbl)) = &self.status_progress {
+                            Some((*p, lbl.clone(), false))
+                        } else if self.pkg_loading {
+                            Some((0.35, "Loading package...".to_string(), true))
+                        } else if self.bg_pending > 0 {
+                            let lbl = if self.active_bg_title.is_empty() {
+                                "Running background task...".to_string()
+                            } else {
+                                format!("{}...", self.active_bg_title)
+                            };
+                            Some((0.5, lbl, true))
+                        } else if let Some((id, dl)) =
+                            self.tool_downloads.iter().find(|(_, s)| s.active)
+                        {
+                            Some((dl.progress, format!("{id}: {}", dl.status), false))
+                        } else {
+                            None
+                        };
+
+                    if let Some((pct, label, indeterminate)) = active_prog {
+                        let bar_text = if indeterminate {
+                            "Working...".to_string()
+                        } else {
+                            format!("{}%", (pct.clamp(0.0, 1.0) * 100.0).round() as u32)
+                        };
+                        ui.add(
+                            egui::ProgressBar::new(pct.clamp(0.0, 1.0))
+                                .desired_width(150.0)
+                                .text(bar_text)
+                                .animate(true),
+                        );
+                        ui.small(label);
+                    } else {
+                        ui.label("F1: Shortcuts | F5: Reverify | Ctrl+`: Terminal | Ctrl+T: Theme");
+                    }
                 });
             });
         });
