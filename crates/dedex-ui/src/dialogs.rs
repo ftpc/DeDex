@@ -1,9 +1,19 @@
 //! Modal dialogs with Minimize / Maximize / Close controls for `dedex-ui`.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use dedex_mcp::tool_definitions;
 use eframe::egui;
+
+/// Live download/install progress state for a Marketplace tool.
+#[derive(Debug, Clone)]
+pub struct ToolDownloadState {
+    pub progress: f32,
+    pub status: String,
+    pub active: bool,
+    pub failed: bool,
+}
 
 /// Tool entry displayed in the DeDex Marketplace.
 #[derive(Debug, Clone, Copy)]
@@ -162,6 +172,7 @@ pub fn show_dialog(
     dark_mode: &mut bool,
     adb_path: &mut String,
     active_decompiler: &mut String,
+    tool_downloads: &HashMap<String, ToolDownloadState>,
     status_msg: &mut String,
     icon_tex: Option<&egui::TextureHandle>,
 ) -> Option<MarketplaceAction> {
@@ -309,7 +320,9 @@ pub fn show_dialog(
                             let full_w = ui.available_width();
                             for tool in MARKETPLACE_TOOLS {
                                 let tool_dir = Path::new("dedex_tools").join(tool.id);
-                                let installed = is_tool_installed(tool.id);
+                                let dl_state = tool_downloads.get(tool.id);
+                                let is_downloading = dl_state.is_some_and(|s| s.active);
+                                let installed = !is_downloading && is_tool_installed(tool.id);
                                 let badge_col = match tool.id {
                                     "jd-gui" | "jadx" => egui::Color32::from_rgb(56, 139, 253),
                                     "fission" => egui::Color32::from_rgb(163, 113, 247),
@@ -347,7 +360,12 @@ pub fn show_dialog(
                                             ui.with_layout(
                                                 egui::Layout::right_to_left(egui::Align::Center),
                                                 |ui| {
-                                                    if installed {
+                                                    if is_downloading {
+                                                        ui.colored_label(
+                                                            egui::Color32::from_rgb(56, 139, 253),
+                                                            "⏳ Installing...",
+                                                        );
+                                                    } else if installed {
                                                         ui.colored_label(
                                                             egui::Color32::from_rgb(63, 185, 80),
                                                             "● Installed",
@@ -371,17 +389,48 @@ pub fn show_dialog(
                                                 .small()
                                                 .color(url_col),
                                         );
+                                        if let Some(st) = dl_state {
+                                            ui.add_space(4.0);
+                                            let bar = egui::ProgressBar::new(st.progress)
+                                                .show_percentage()
+                                                .animate(st.active)
+                                                .desired_width(ui.available_width());
+                                            ui.add(bar);
+                                            let st_col = if st.failed {
+                                                egui::Color32::from_rgb(248, 81, 73)
+                                            } else if !st.active && st.progress >= 1.0 {
+                                                egui::Color32::from_rgb(63, 185, 80)
+                                            } else {
+                                                desc_col
+                                            };
+                                            ui.label(
+                                                egui::RichText::new(&st.status)
+                                                    .small()
+                                                    .color(st_col),
+                                            );
+                                        }
                                         ui.add_space(6.0);
                                         ui.horizontal(|ui| {
+                                            let dl_lbl = if is_downloading {
+                                                "⏳ Downloading..."
+                                            } else if installed {
+                                                "🔄 Re-Download"
+                                            } else {
+                                                "⬇ Download & Install"
+                                            };
                                             let dl_btn = egui::Button::new(
-                                                egui::RichText::new("⬇ Download & Install")
+                                                egui::RichText::new(dl_lbl)
                                                     .color(egui::Color32::WHITE)
                                                     .strong(),
                                             )
-                                            .fill(egui::Color32::from_rgb(31, 111, 235))
+                                            .fill(if is_downloading {
+                                                egui::Color32::from_rgb(68, 76, 86)
+                                            } else {
+                                                egui::Color32::from_rgb(31, 111, 235)
+                                            })
                                             .rounding(5.0);
                                             if ui
-                                                .add(dl_btn)
+                                                .add_enabled(!is_downloading, dl_btn)
                                                 .on_hover_text(format!(
                                                     "Download into {}",
                                                     tool_dir.display()

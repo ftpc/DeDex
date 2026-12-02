@@ -1,6 +1,6 @@
 //! Multi-tab integrated Terminal (DeDex CLI, CMD, PowerShell) & Android ADB runner.
 
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -279,6 +279,130 @@ pub fn spawn_shell_task(
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let out = run_shell_with_timeout(&program, &arg_refs, Duration::from_secs(timeout_secs));
         let _ = tx.send((title, out));
+    });
+}
+
+/// Live progress message emitted by background Marketplace downloads.
+#[derive(Debug, Clone)]
+pub enum ProgressMsg {
+    Update {
+        tool_id: String,
+        progress: f32,
+        status: String,
+    },
+    Finished {
+        tool_id: String,
+        title: String,
+        output: String,
+        success: bool,
+    },
+}
+
+/// Spawns a PowerShell download/build command and streams `DEDEX_PROGRESS:<pct>|<msg>` lines live.
+pub fn spawn_progress_task(
+    tx: mpsc::Sender<ProgressMsg>,
+    tool_id: String,
+    title: String,
+    script: String,
+    timeout_secs: u64,
+) {
+    std::thread::spawn(move || {
+        let mut cmd = Command::new("powershell");
+        cmd.args(["-NoProfile", "-Command", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = tx.send(ProgressMsg::Finished {
+                    tool_id,
+                    title,
+                    output: format!("Failed to launch powershell: {e}"),
+                    success: false,
+                });
+                return;
+            }
+        };
+
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let tx_out = tx.clone();
+        let tid_out = tool_id.clone();
+        let out_handle = std::thread::spawn(move || -> String {
+            let mut log = String::new();
+            if let Some(p) = stdout_pipe {
+                let reader = BufReader::new(p);
+                for line in reader.lines().map_while(Result::ok) {
+                    if let Some(rest) = line.strip_prefix("DEDEX_PROGRESS:") {
+                        let mut parts = rest.splitn(2, '|');
+                        let pct: f32 = parts
+                            .next()
+                            .and_then(|s| s.trim().parse().ok())
+                            .unwrap_or(0.0);
+                        let status = parts.next().unwrap_or("Working...").trim().to_string();
+                        let _ = tx_out.send(ProgressMsg::Update {
+                            tool_id: tid_out.clone(),
+                            progress: (pct / 100.0).clamp(0.0, 1.0),
+                            status,
+                        });
+                    } else {
+                        log.push_str(&line);
+                        log.push('\n');
+                    }
+                }
+            }
+            log
+        });
+        let err_handle = std::thread::spawn(move || -> Vec<u8> {
+            let mut buf = Vec::new();
+            if let Some(mut p) = stderr_pipe {
+                let _ = p.read_to_end(&mut buf);
+            }
+            buf
+        });
+
+        let timeout = Duration::from_secs(timeout_secs);
+        let start = Instant::now();
+        let mut timed_out = false;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Some(st),
+                Ok(None) => {
+                    if start.elapsed() >= timeout {
+                        timed_out = true;
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(_) => break None,
+            }
+        };
+
+        let mut combined = out_handle.join().unwrap_or_default();
+        let stderr_bytes = err_handle.join().unwrap_or_default();
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
+        if !stderr.is_empty() {
+            if !combined.is_empty() && !combined.ends_with('\n') {
+                combined.push('\n');
+            }
+            combined.push_str(&stderr);
+        }
+        let success = !timed_out && status.is_some_and(|s| s.success());
+        if timed_out {
+            combined.push_str(&format!("\n[Timed out after {}s]", timeout.as_secs()));
+        }
+        let _ = tx.send(ProgressMsg::Finished {
+            tool_id,
+            title,
+            output: combined,
+            success,
+        });
     });
 }
 

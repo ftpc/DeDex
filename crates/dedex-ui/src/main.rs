@@ -6,7 +6,7 @@ mod project;
 mod syntax;
 mod terminal;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
@@ -38,6 +38,7 @@ use dedex_verify::{
 };
 use dialogs::{
     installed_decompilers, show_dialog, ActiveDialog, MarketplaceAction, MarketplaceTool,
+    ToolDownloadState,
 };
 use eframe::egui;
 use project::{
@@ -46,7 +47,10 @@ use project::{
 };
 use serde::{Deserialize, Serialize};
 use syntax::highlight_code;
-use terminal::{pick_android_file_windows, spawn_shell_task, ConsolePanelState, TerminalKind};
+use terminal::{
+    pick_android_file_windows, spawn_progress_task, spawn_shell_task, ConsolePanelState,
+    ProgressMsg, TerminalKind,
+};
 
 const ICON_PNG: &[u8] = include_bytes!("../../../images/icon.png");
 
@@ -216,11 +220,15 @@ pub struct DedexApp {
     bg_tx: mpsc::Sender<(String, String)>,
     bg_rx: mpsc::Receiver<(String, String)>,
     bg_pending: usize,
+    prog_tx: mpsc::Sender<ProgressMsg>,
+    prog_rx: mpsc::Receiver<ProgressMsg>,
+    tool_downloads: HashMap<String, ToolDownloadState>,
 }
 
 impl Default for DedexApp {
     fn default() -> Self {
         let (bg_tx, bg_rx) = mpsc::channel();
+        let (prog_tx, prog_rx) = mpsc::channel();
         let corpus_count = FailureCorpus::load(Path::new(".dedex/failure_corpus.json"))
             .map(|c| c.entries.len())
             .unwrap_or(0);
@@ -270,6 +278,9 @@ impl Default for DedexApp {
             bg_tx,
             bg_rx,
             bg_pending: 0,
+            prog_tx,
+            prog_rx,
+            tool_downloads: HashMap::new(),
         }
     }
 }
@@ -1078,54 +1089,106 @@ impl DedexApp {
     fn download_marketplace_tool(&mut self, tool: MarketplaceTool) {
         let dest_dir = format!("dedex_tools\\{}", tool.id);
         let timeout_secs = if tool.id == "fission" { 360 } else { 180 };
+        self.tool_downloads.insert(
+            tool.id.to_string(),
+            ToolDownloadState {
+                progress: 0.02,
+                status: format!("Starting {} download...", tool.name),
+                active: true,
+                failed: false,
+            },
+        );
+        self.status_msg = format!("Downloading {}...", tool.name);
+
+        let dl_fn = "\
+function Download-WithProgress($url, $outPath, $maxPct) { \
+  $req = [System.Net.HttpWebRequest]::Create($url); \
+  $req.UserAgent = 'DeDex-IDE'; \
+  $resp = $req.GetResponse(); \
+  $total = $resp.ContentLength; \
+  $inStream = $resp.GetResponseStream(); \
+  $outStream = [System.IO.File]::Create($outPath); \
+  $buf = New-Object byte[] 65536; \
+  $readTotal = 0; $lastPct = -1; \
+  while (($n = $inStream.Read($buf, 0, $buf.Length)) -gt 0) { \
+    $outStream.Write($buf, 0, $n); \
+    $readTotal += $n; \
+    if ($total -gt 0) { \
+      $p = [int](5 + ($readTotal / $total) * ($maxPct - 5)); \
+      if ($p -ne $lastPct) { $lastPct = $p; Write-Output ('DEDEX_PROGRESS:' + $p + '|Downloading... ' + [int](($readTotal * 100) / $total) + '%') } \
+    } else { \
+      $mb = [math]::Round($readTotal / 1MB, 1); \
+      $p = [math]::Min($maxPct, 10 + [int]($mb * 2)); \
+      if ($p -ne $lastPct) { $lastPct = $p; Write-Output ('DEDEX_PROGRESS:' + $p + '|Downloading... ' + $mb + ' MB') } \
+    } \
+  }; \
+  $outStream.Close(); $inStream.Close(); $resp.Close(); \
+};";
+
         let build_fission = if tool.id == "fission" {
             format!(
-                "; $toml = Get-ChildItem '{dest_dir}' -Recurse -Filter 'Cargo.toml' | Sort-Object {{ $_.FullName.Length }} | Select-Object -First 1 -ExpandProperty FullName; \
-                 if ($toml) {{ cargo build --release --manifest-path $toml }}"
+                "Write-Output 'DEDEX_PROGRESS:88|Building Fission release binary (cargo)...'; \
+                 $toml = Get-ChildItem '{dest_dir}' -Recurse -Filter 'Cargo.toml' | Sort-Object {{ $_.FullName.Length }} | Select-Object -First 1 -ExpandProperty FullName; \
+                 if ($toml) {{ cargo build --release --manifest-path $toml }};"
             )
         } else {
             String::new()
         };
+
         let script = if let Some(zip_url) = tool.direct_zip_url {
+            let dl_max = if tool.id == "fission" { 75 } else { 80 };
             format!(
                 "$ErrorActionPreference='Stop'; \
+                 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
+                 {dl_fn} \
                  New-Item -ItemType Directory -Force -Path '{dest_dir}' | Out-Null; \
                  $outZip = Join-Path '{dest_dir}' '{id}.zip'; \
-                 if (-not (Test-Path $outZip)) {{ Invoke-WebRequest -Uri '{zip_url}' -OutFile $outZip }}; \
+                 if (-not (Test-Path $outZip)) {{ Download-WithProgress '{zip_url}' $outZip {dl_max} }}; \
+                 Write-Output 'DEDEX_PROGRESS:82|Extracting archive...'; \
                  tar -xf $outZip -C '{dest_dir}'; \
-                 Remove-Item $outZip -Force -ErrorAction SilentlyContinue{build_fission}; \
+                 Remove-Item $outZip -Force -ErrorAction SilentlyContinue; \
+                 {build_fission} \
+                 Write-Output 'DEDEX_PROGRESS:100|Completed'; \
                  Write-Output 'Installed {name} into {dest_dir}'",
                 id = tool.id,
                 name = tool.name,
             )
         } else if let Some(repo) = tool.github_repo {
             let ext = tool.asset_ext;
+            let dl_max = if ext == ".zip" { 80 } else { 95 };
             let expand = if ext == ".zip" {
                 format!(
-                    "tar -xf $outFile -C '{dest_dir}'; Remove-Item $outFile -Force -ErrorAction SilentlyContinue;"
+                    "Write-Output 'DEDEX_PROGRESS:85|Extracting archive...'; \
+                     tar -xf $outFile -C '{dest_dir}'; \
+                     Remove-Item $outFile -Force -ErrorAction SilentlyContinue;"
                 )
             } else {
                 String::new()
             };
             format!(
                 "$ErrorActionPreference='Stop'; \
+                 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
+                 {dl_fn} \
                  New-Item -ItemType Directory -Force -Path '{dest_dir}' | Out-Null; \
+                 Write-Output 'DEDEX_PROGRESS:5|Querying latest GitHub release...'; \
                  $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/{repo}/releases/latest' -Headers @{{ 'User-Agent' = 'DeDex-IDE' }}; \
                  $asset = $rel.assets | Where-Object {{ $_.name -like '*{ext}' }} | Select-Object -First 1; \
                  if (-not $asset) {{ throw 'No matching {ext} release asset found for {repo}' }}; \
                  $outFile = Join-Path '{dest_dir}' $asset.name; \
-                 Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $outFile; \
+                 Download-WithProgress $asset.browser_download_url $outFile {dl_max}; \
                  {expand} \
+                 Write-Output 'DEDEX_PROGRESS:100|Completed'; \
                  Write-Output ('Installed ' + $asset.name + ' into {dest_dir}')",
             )
         } else {
             return;
         };
 
-        self.spawn_bg_command(
-            &format!("Download {}", tool.name),
-            "powershell",
-            vec!["-NoProfile".into(), "-Command".into(), script],
+        spawn_progress_task(
+            self.prog_tx.clone(),
+            tool.id.to_string(),
+            format!("Download {}", tool.name),
+            script,
             timeout_secs,
         );
     }
@@ -1614,8 +1677,58 @@ impl eframe::App for DedexApp {
             self.console.log_to_console(&title, &out);
             self.status_msg = format!("Finished: {title}");
         }
-        if self.bg_pending > 0 {
-            ctx.request_repaint_after(Duration::from_millis(100));
+        while let Ok(msg) = self.prog_rx.try_recv() {
+            match msg {
+                ProgressMsg::Update {
+                    tool_id,
+                    progress,
+                    status,
+                } => {
+                    self.tool_downloads.insert(
+                        tool_id,
+                        ToolDownloadState {
+                            progress,
+                            status,
+                            active: true,
+                            failed: false,
+                        },
+                    );
+                }
+                ProgressMsg::Finished {
+                    tool_id,
+                    title,
+                    output,
+                    success,
+                } => {
+                    self.console.log_to_console(&title, &output);
+                    if success {
+                        self.tool_downloads.insert(
+                            tool_id,
+                            ToolDownloadState {
+                                progress: 1.0,
+                                status: "Completed — Ready to use".to_string(),
+                                active: false,
+                                failed: false,
+                            },
+                        );
+                        self.status_msg = format!("Completed: {title}");
+                    } else {
+                        self.tool_downloads.insert(
+                            tool_id,
+                            ToolDownloadState {
+                                progress: 0.0,
+                                status: "Failed (see Console output)".to_string(),
+                                active: false,
+                                failed: true,
+                            },
+                        );
+                        self.status_msg = format!("Failed: {title}");
+                    }
+                }
+            }
+        }
+        if self.bg_pending > 0 || self.tool_downloads.values().any(|s| s.active) {
+            ctx.request_repaint_after(Duration::from_millis(50));
         }
         if self.icon_tex.is_none() {
             if let Ok(img) = image::load_from_memory(ICON_PNG) {
@@ -2387,6 +2500,7 @@ impl eframe::App for DedexApp {
             &mut self.dark_mode,
             &mut self.adb_path,
             &mut self.active_decompiler,
+            &self.tool_downloads,
             &mut self.status_msg,
             self.icon_tex.as_ref(),
         );
