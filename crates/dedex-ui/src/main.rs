@@ -330,6 +330,25 @@ impl DedexApp {
             self.jni_xrefs.len(),
             self.findings.len()
         );
+        self.show_left_panel = true;
+        self.left_minimized = false;
+        if !self.classes.is_empty() {
+            self.left_tab = LeftTab::Classes;
+            let entry = self
+                .classes
+                .iter()
+                .find(|c| c.contains("MainActivity"))
+                .or_else(|| {
+                    self.classes.iter().find(|c| {
+                        !c.ends_with("/R;") && !c.contains("/R$") && !c.contains("BuildConfig")
+                    })
+                })
+                .or_else(|| self.classes.first())
+                .cloned();
+            if let Some(desc) = entry {
+                self.select_class(&desc);
+            }
+        }
     }
 
     fn active_tab(&self) -> Option<&OpenClassTab> {
@@ -678,6 +697,11 @@ impl DedexApp {
                     .clicked()
                 {
                     self.console.maximized = !self.console.maximized;
+                    if self.console.maximized {
+                        self.left_maximized = false;
+                        self.right_maximized = false;
+                        self.center_maximized = false;
+                    }
                 }
                 if ui.small_button("🗕").on_hover_text("Minimize").clicked() {
                     self.console.minimized = true;
@@ -714,6 +738,196 @@ impl DedexApp {
         if run_cmd {
             self.console.run_active_command(&self.adb_path);
         }
+    }
+
+    fn render_left_explorer_contents(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.strong("Explorer");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("✖").on_hover_text("Close").clicked() {
+                    self.show_left_panel = false;
+                    self.left_maximized = false;
+                }
+                let max_lbl = if self.left_maximized { "🗗" } else { "🗖" };
+                if ui
+                    .small_button(max_lbl)
+                    .on_hover_text("Maximize / Restore")
+                    .clicked()
+                {
+                    self.left_maximized = !self.left_maximized;
+                    if self.left_maximized {
+                        self.right_maximized = false;
+                        self.console.maximized = false;
+                        self.center_maximized = false;
+                    }
+                }
+                if ui.small_button("🗕").on_hover_text("Minimize").clicked() {
+                    self.left_minimized = true;
+                    self.left_maximized = false;
+                }
+            });
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut self.left_tab, LeftTab::ProjectExplorer, "📁 Project");
+            ui.selectable_value(
+                &mut self.left_tab,
+                LeftTab::Classes,
+                format!("🌳 Classes ({})", self.classes.len()),
+            );
+        });
+        ui.separator();
+
+        let mut open_picker = false;
+        match self.left_tab {
+            LeftTab::ProjectExplorer => {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    if self.archive_files.is_empty() {
+                        ui.label("No package loaded.");
+                        ui.add_space(6.0);
+                        if ui.button("📂 Open APK / AAB / DEX...").clicked() {
+                            open_picker = true;
+                        }
+                        ui.add_space(4.0);
+                        ui.small(
+                            "Or drag & drop an .apk, .aab, .dex, or .so file onto this window.",
+                        );
+                    } else {
+                        ui.strong(format!("Package Files ({}):", self.archive_files.len()));
+                        for f in self.archive_files.iter().take(400) {
+                            ui.label(format!("📄 {f}"));
+                        }
+                    }
+                });
+            }
+            LeftTab::Classes => {
+                let mut clicked = None;
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    if self.classes.is_empty() {
+                        ui.label("No classes loaded.");
+                        ui.add_space(6.0);
+                        if ui.button("📂 Open APK / AAB / DEX...").clicked() {
+                            open_picker = true;
+                        }
+                    } else if self.search_query.trim().is_empty() {
+                        for cls in self.classes.iter().take(500) {
+                            let selected = self.selected_class.as_deref() == Some(cls.as_str());
+                            if ui.selectable_label(selected, cls).clicked() {
+                                clicked = Some(cls.clone());
+                            }
+                        }
+                    } else {
+                        for hit in self.symbol_index.fuzzy_search(&self.search_query, 200) {
+                            let selected =
+                                self.selected_class.as_deref() == Some(hit.text.as_str());
+                            if ui.selectable_label(selected, &hit.text).clicked() {
+                                clicked = Some(hit.text.clone());
+                            }
+                        }
+                    }
+                });
+                if let Some(c) = clicked {
+                    self.select_class(&c);
+                }
+            }
+        }
+        if open_picker {
+            if let Some(picked) = pick_android_file_windows() {
+                self.path_input = picked;
+                self.open_target();
+            }
+        }
+    }
+
+    fn render_inspector_contents(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.strong("Inspector");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("✖").on_hover_text("Close").clicked() {
+                    self.show_right_panel = false;
+                    self.right_maximized = false;
+                }
+                let max_lbl = if self.right_maximized { "🗗" } else { "🗖" };
+                if ui
+                    .small_button(max_lbl)
+                    .on_hover_text("Maximize / Restore")
+                    .clicked()
+                {
+                    self.right_maximized = !self.right_maximized;
+                    if self.right_maximized {
+                        self.left_maximized = false;
+                        self.console.maximized = false;
+                        self.center_maximized = false;
+                    }
+                }
+                if ui.small_button("🗕").on_hover_text("Minimize").clicked() {
+                    self.right_minimized = true;
+                    self.right_maximized = false;
+                }
+            });
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut self.right_tab, RightTab::SmaliAndCfg, "Smali / CFG");
+            ui.selectable_value(&mut self.right_tab, RightTab::JniXrefs, "JNI Xrefs");
+            ui.selectable_value(&mut self.right_tab, RightTab::ManifestAndHybrid, "Manifest");
+            ui.selectable_value(&mut self.right_tab, RightTab::SecurityAudit, "Security");
+            ui.selectable_value(&mut self.right_tab, RightTab::Reverification, "Reverify");
+        });
+        ui.separator();
+        egui::ScrollArea::vertical().show(ui, |ui| match self.right_tab {
+            RightTab::SmaliAndCfg => {
+                if let Some(tab) = self.active_tab() {
+                    if let Some(m) = tab.decompiled.methods.get(tab.selected_method_idx) {
+                        let job = highlight_code(&m.data.smali, self.dark_mode);
+                        ui.label(job);
+                        if let Some(dot) = &m.data.dot_cfg {
+                            ui.separator();
+                            ui.label("CFG (.dot):");
+                            ui.monospace(dot);
+                        }
+                    }
+                }
+            }
+            RightTab::JniXrefs => {
+                for x in &self.jni_xrefs {
+                    ui.label(format!(
+                        "{}::{} -> {:?}",
+                        x.java_class, x.method_name, x.binding_kind
+                    ));
+                    ui.monospace(&x.c_signature);
+                    ui.separator();
+                }
+            }
+            RightTab::ManifestAndHybrid => {
+                if let Some(mf) = &self.manifest {
+                    ui.strong(format!("Package: {}", mf.package_name));
+                    ui.label(format!("Permissions: {}", mf.permissions.len()));
+                    ui.label(format!("Activities: {}", mf.activities.len()));
+                    ui.separator();
+                    ui.monospace(&mf.xml_text);
+                } else {
+                    ui.label("No manifest decoded.");
+                }
+            }
+            RightTab::SecurityAudit => {
+                for f in &self.findings {
+                    ui.strong(format!("[{:?}] {} ({})", f.severity, f.title, f.rule_id));
+                    ui.label(&f.evidence);
+                    ui.separator();
+                }
+            }
+            RightTab::Reverification => {
+                if let Some(rev) = &self.last_reverify {
+                    ui.strong(format!("Method: {}", rev.method_name));
+                    ui.label(format!(
+                        "Status: {:?} | Seeds Run: {}",
+                        rev.status, rev.tests_run
+                    ));
+                    ui.label(format!("Divergences: {}", rev.divergences.len()));
+                } else {
+                    ui.label("Select a method and press F5 (or click Reverify) to run differential Bytecode vs SSA IR equivalence.");
+                }
+            }
+        });
     }
 }
 
@@ -1167,19 +1381,18 @@ impl eframe::App for DedexApp {
         }
 
         // Left Panel: Project Explorer + Classes (with Minimize / Maximize / Close)
-        if self.show_left_panel && !self.center_maximized {
-            let left_w = if self.left_maximized {
-                900.0
-            } else if self.left_minimized {
-                36.0
-            } else {
-                290.0
-            };
-            egui::SidePanel::left("left_explorer")
-                .resizable(!self.left_minimized)
-                .default_width(left_w)
-                .show(ctx, |ui| {
-                    if self.left_minimized {
+        let screen_w = ctx.screen_rect().width().max(640.0);
+        if self.show_left_panel
+            && !self.center_maximized
+            && !self.left_maximized
+            && !self.right_maximized
+            && !(self.console.visible && self.console.maximized)
+        {
+            if self.left_minimized {
+                egui::SidePanel::left("left_explorer_minimized")
+                    .resizable(false)
+                    .exact_width(34.0)
+                    .show(ctx, |ui| {
                         if ui
                             .small_button("▶")
                             .on_hover_text("Restore Project Explorer")
@@ -1194,101 +1407,39 @@ impl eframe::App for DedexApp {
                         if ui.small_button("✖").on_hover_text("Close").clicked() {
                             self.show_left_panel = false;
                         }
-                        return;
-                    }
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(
-                            &mut self.left_tab,
-                            LeftTab::ProjectExplorer,
-                            "📁 Project",
-                        );
-                        ui.selectable_value(
-                            &mut self.left_tab,
-                            LeftTab::Classes,
-                            format!("🌳 Classes ({})", self.classes.len()),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("✖").on_hover_text("Close").clicked() {
-                                self.show_left_panel = false;
-                            }
-                            let max_lbl = if self.left_maximized { "🗗" } else { "🗖" };
-                            if ui
-                                .small_button(max_lbl)
-                                .on_hover_text("Maximize / Restore")
-                                .clicked()
-                            {
-                                self.left_maximized = !self.left_maximized;
-                            }
-                            if ui.small_button("🗕").on_hover_text("Minimize").clicked() {
-                                self.left_minimized = true;
-                                self.left_maximized = false;
-                            }
-                        });
                     });
-                    ui.separator();
-
-                    match self.left_tab {
-                        LeftTab::ProjectExplorer => {
-                            egui::ScrollArea::vertical().show(ui, |ui| {
-                                if self.archive_files.is_empty() {
-                                    ui.label("No package loaded.");
-                                } else {
-                                    ui.strong(format!(
-                                        "Package Files ({}):",
-                                        self.archive_files.len()
-                                    ));
-                                    for f in self.archive_files.iter().take(400) {
-                                        ui.label(format!("📄 {f}"));
-                                    }
-                                }
-                            });
-                        }
-                        LeftTab::Classes => {
-                            let mut clicked = None;
-                            egui::ScrollArea::vertical().show(ui, |ui| {
-                                if self.search_query.trim().is_empty() {
-                                    for cls in self.classes.iter().take(500) {
-                                        let selected =
-                                            self.selected_class.as_deref() == Some(cls.as_str());
-                                        if ui.selectable_label(selected, cls).clicked() {
-                                            clicked = Some(cls.clone());
-                                        }
-                                    }
-                                } else {
-                                    for hit in
-                                        self.symbol_index.fuzzy_search(&self.search_query, 200)
-                                    {
-                                        let selected = self.selected_class.as_deref()
-                                            == Some(hit.text.as_str());
-                                        if ui.selectable_label(selected, &hit.text).clicked() {
-                                            clicked = Some(hit.text.clone());
-                                        }
-                                    }
-                                }
-                            });
-                            if let Some(c) = clicked {
-                                self.select_class(&c);
-                            }
-                        }
-                    }
-                });
+            } else {
+                let min_left = 230.0_f32.min(screen_w * 0.30);
+                let max_left = (screen_w * 0.50).max(min_left + 20.0);
+                let def_left = 290.0_f32.clamp(min_left, max_left);
+                egui::SidePanel::left("left_explorer")
+                    .resizable(true)
+                    .min_width(min_left)
+                    .max_width(max_left)
+                    .default_width(def_left)
+                    .show(ctx, |ui| {
+                        self.render_left_explorer_contents(ui);
+                    });
+            }
         }
 
         // Right Inspector Panel (with Minimize / Maximize / Close)
-        if self.show_right_panel && !self.center_maximized {
-            let right_w = if self.right_maximized {
-                900.0
-            } else if self.right_minimized {
-                36.0
-            } else {
-                400.0
-            };
-            egui::SidePanel::right("inspector")
-                .resizable(!self.right_minimized)
-                .default_width(right_w)
-                .show(ctx, |ui| {
-                    if self.right_minimized {
-                        if ui.small_button("◀").on_hover_text("Restore Inspector").clicked() {
+        if self.show_right_panel
+            && !self.center_maximized
+            && !self.right_maximized
+            && !self.left_maximized
+            && !(self.console.visible && self.console.maximized)
+        {
+            if self.right_minimized {
+                egui::SidePanel::right("inspector_minimized")
+                    .resizable(false)
+                    .exact_width(34.0)
+                    .show(ctx, |ui| {
+                        if ui
+                            .small_button("◀")
+                            .on_hover_text("Restore Inspector")
+                            .clicked()
+                        {
                             self.right_minimized = false;
                         }
                         if ui.small_button("🗖").on_hover_text("Maximize").clicked() {
@@ -1298,88 +1449,37 @@ impl eframe::App for DedexApp {
                         if ui.small_button("✖").on_hover_text("Close").clicked() {
                             self.show_right_panel = false;
                         }
-                        return;
-                    }
-                    ui.horizontal_wrapped(|ui| {
-                        ui.selectable_value(&mut self.right_tab, RightTab::SmaliAndCfg, "Smali / CFG");
-                        ui.selectable_value(&mut self.right_tab, RightTab::JniXrefs, "JNI Xrefs");
-                        ui.selectable_value(&mut self.right_tab, RightTab::ManifestAndHybrid, "Manifest");
-                        ui.selectable_value(&mut self.right_tab, RightTab::SecurityAudit, "Security");
-                        ui.selectable_value(&mut self.right_tab, RightTab::Reverification, "Reverify");
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("✖").on_hover_text("Close").clicked() {
-                                self.show_right_panel = false;
-                            }
-                            let max_lbl = if self.right_maximized { "🗗" } else { "🗖" };
-                            if ui.small_button(max_lbl).on_hover_text("Maximize / Restore").clicked() {
-                                self.right_maximized = !self.right_maximized;
-                            }
-                            if ui.small_button("🗕").on_hover_text("Minimize").clicked() {
-                                self.right_minimized = true;
-                                self.right_maximized = false;
-                            }
-                        });
                     });
-                    ui.separator();
-                    egui::ScrollArea::vertical().show(ui, |ui| match self.right_tab {
-                        RightTab::SmaliAndCfg => {
-                            if let Some(tab) = self.active_tab() {
-                                if let Some(m) = tab.decompiled.methods.get(tab.selected_method_idx) {
-                                    let job = highlight_code(&m.data.smali, self.dark_mode);
-                                    ui.label(job);
-                                    if let Some(dot) = &m.data.dot_cfg {
-                                        ui.separator();
-                                        ui.label("CFG (.dot):");
-                                        ui.monospace(dot);
-                                    }
-                                }
-                            }
-                        }
-                        RightTab::JniXrefs => {
-                            for x in &self.jni_xrefs {
-                                ui.label(format!("{}::{} -> {:?}", x.java_class, x.method_name, x.binding_kind));
-                                ui.monospace(&x.c_signature);
-                                ui.separator();
-                            }
-                        }
-                        RightTab::ManifestAndHybrid => {
-                            if let Some(mf) = &self.manifest {
-                                ui.strong(format!("Package: {}", mf.package_name));
-                                ui.label(format!("Permissions: {}", mf.permissions.len()));
-                                ui.label(format!("Activities: {}", mf.activities.len()));
-                                ui.separator();
-                                ui.monospace(&mf.xml_text);
-                            } else {
-                                ui.label("No manifest decoded.");
-                            }
-                        }
-                        RightTab::SecurityAudit => {
-                            for f in &self.findings {
-                                ui.strong(format!("[{:?}] {} ({})", f.severity, f.title, f.rule_id));
-                                ui.label(&f.evidence);
-                                ui.separator();
-                            }
-                        }
-                        RightTab::Reverification => {
-                            if let Some(rev) = &self.last_reverify {
-                                ui.strong(format!("Method: {}", rev.method_name));
-                                ui.label(format!("Status: {:?} | Seeds Run: {}", rev.status, rev.tests_run));
-                                ui.label(format!("Divergences: {}", rev.divergences.len()));
-                            } else {
-                                ui.label("Select a method and press F5 (or click Reverify) to run differential Bytecode vs SSA IR equivalence.");
-                            }
-                        }
+            } else {
+                let min_right = 260.0_f32.min(screen_w * 0.35);
+                let max_right = (screen_w * 0.55).max(min_right + 20.0);
+                let def_right = 380.0_f32.clamp(min_right, max_right);
+                egui::SidePanel::right("inspector")
+                    .resizable(true)
+                    .min_width(min_right)
+                    .max_width(max_right)
+                    .default_width(def_right)
+                    .show(ctx, |ui| {
+                        self.render_inspector_contents(ui);
                     });
-                });
+            }
         }
 
-        // Center Panel: either Maximized Console or Multi-Tab Decompiled Code Editor
+        // Center Panel: either Maximized Console/Explorer/Inspector or Multi-Tab Decompiled Code Editor
         egui::CentralPanel::default().show(ctx, |ui| {
+            if self.left_maximized && !self.center_maximized {
+                self.render_left_explorer_contents(ui);
+                return;
+            }
+            if self.right_maximized && !self.center_maximized {
+                self.render_inspector_contents(ui);
+                return;
+            }
             if self.console.visible && self.console.maximized && !self.center_maximized {
                 self.render_console_contents(ui);
                 return;
             }
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 // Multi-file editor tabs
                 let mut close_tab_idx = None;
                 for (t_idx, tab) in self.open_tabs.iter().enumerate() {
@@ -1405,6 +1505,11 @@ impl eframe::App for DedexApp {
                     let max_lbl = if self.center_maximized { "🗗 Restore" } else { "🗖 Maximize" };
                     if ui.small_button(max_lbl).clicked() {
                         self.center_maximized = !self.center_maximized;
+                        if self.center_maximized {
+                            self.left_maximized = false;
+                            self.right_maximized = false;
+                            self.console.maximized = false;
+                        }
                     }
                 });
             });
@@ -1470,6 +1575,7 @@ fn load_app_icon() -> Option<egui::IconData> {
 fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1440.0, 900.0])
+        .with_min_inner_size([640.0, 480.0])
         .with_drag_and_drop(true)
         .with_minimize_button(true)
         .with_maximize_button(true)
