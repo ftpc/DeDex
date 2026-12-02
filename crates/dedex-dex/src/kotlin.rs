@@ -56,6 +56,30 @@ impl KotlinMetadata {
         KotlinMetadataKind::from(self.kind)
     }
 
+    /// Unpacks Kotlin `@Metadata(d1 = [...])` 7-bit-to-8-bit `BitEncoding` strings into raw protobuf bytes.
+    pub fn decode_bit_encoding(data1: &[String]) -> Vec<u8> {
+        let mut raw7 = Vec::new();
+        for s in data1 {
+            for b in s.bytes() {
+                raw7.push(b & 0x7f);
+            }
+        }
+        // Standard BitEncoding: 8 bytes of 7-bit data -> 7 bytes of 8-bit data
+        let mut out = Vec::with_capacity((raw7.len() * 7) / 8);
+        let mut bit_buf: u32 = 0;
+        let mut bit_len: u32 = 0;
+        for b in raw7 {
+            bit_buf |= (b as u32) << bit_len;
+            bit_len += 7;
+            if bit_len >= 8 {
+                out.push((bit_buf & 0xff) as u8);
+                bit_buf >>= 8;
+                bit_len -= 8;
+            }
+        }
+        out
+    }
+
     /// Decodes a raw protobuf wire message (e.g., extracted from `d1` bit-packed bytes).
     pub fn decode_proto_wire(bytes: &[u8]) -> Result<Vec<(u32, ProtoValue<'_>)>> {
         let mut fields = Vec::new();

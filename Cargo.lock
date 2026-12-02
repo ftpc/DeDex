@@ -929,6 +929,7 @@ dependencies = [
  "dedex-core",
  "dedex-dalvik-ir",
  "dedex-dex",
+ "dedex-hybrid",
  "dedex-jni",
  "dedex-learn",
  "dedex-mcp",

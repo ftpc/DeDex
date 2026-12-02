@@ -15,6 +15,7 @@ dedex-dex = { workspace = true }
 dedex-dalvik-ir = { workspace = true }
 dedex-native = { workspace = true }
 dedex-jni = { workspace = true }
+dedex-hybrid = { workspace = true }
 dedex-verify = { workspace = true }
 dedex-learn = { workspace = true }
 dedex-mcp = { workspace = true }

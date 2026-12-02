@@ -36,6 +36,24 @@ pub fn scan_rodata_advisories(lib_name: &str, rodata: &[u8]) -> Vec<AuditFinding
             evidence: lib_name.to_string(),
         });
     }
+    if text.contains("libcurl/7.") {
+        findings.push(AuditFinding {
+            rule_id: "CVE-NATIVE-CURL-LEGACY".to_string(),
+            masvs_or_mitre: "CWE-1104".to_string(),
+            severity: Severity::Medium,
+            title: "Legacy libcurl 7.x detected in native library".to_string(),
+            evidence: lib_name.to_string(),
+        });
+    }
+    if text.contains("inflate 1.2.") && !text.contains("1.2.13") {
+        findings.push(AuditFinding {
+            rule_id: "CVE-NATIVE-ZLIB-LEGACY".to_string(),
+            masvs_or_mitre: "CWE-787".to_string(),
+            severity: Severity::Medium,
+            title: "Older zlib 1.2.x (< 1.2.13) banner detected in native library".to_string(),
+            evidence: lib_name.to_string(),
+        });
+    }
 
     findings
 }

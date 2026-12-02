@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use dedex_agent::triage_package;
 use dedex_container::{
     decode_aab_manifest_proto, decode_axml, inspect_signatures, LenientZip, ManifestSummary,
-    SignatureReport,
+    ResourceTable, SignatureReport,
 };
 use dedex_core::{
     detect_file_kind, AndroidFileKind, BudgetConfig, ByteSource, IndexedItem, SymbolIndex,
@@ -18,6 +18,7 @@ use dedex_dalvik_ir::{
     ControlFlowGraph, DecompiledClass,
 };
 use dedex_dex::{extract_embedded_dex_slices, DexFile};
+use dedex_hybrid::inspect_hybrid_apk;
 use dedex_jni::resolve_jni_xrefs;
 use dedex_learn::{evaluate_promotion_gate, synthesize_candidate_rules, FailureCorpus};
 use dedex_mcp::run_stdio_server;
@@ -143,6 +144,8 @@ fn main() -> ExitCode {
         }
         "learn" => cmd_learn(target, args.iter().any(|a| a == "--apply"), as_json),
         "agent" => cmd_agent(target, as_json),
+        "hybrid" => cmd_hybrid(target, as_json),
+        "arsc" => cmd_arsc(target, as_json),
         "search" => {
             let query = args.get(3).map(String::as_str).unwrap_or("");
             let fuzzy = args.iter().any(|a| a == "--fuzzy");
@@ -158,9 +161,13 @@ fn main() -> ExitCode {
 fn print_usage() {
     eprintln!("Usage:");
     eprintln!("  dedex info <file.apk|aab|dex|vdex|oat> [--json]");
-    eprintln!("  dedex decomp <file.apk|dex|vdex|oat> [--class <substring>] [--json]");
+    eprintln!(
+        "  dedex decomp <file.apk|dex|vdex|oat> [--class <substring>] [--out <dir>] [--json]"
+    );
     eprintln!("  dedex native <file.apk|so> [--lib <name>] [--fn <symbol>] [--mode auto|deep|fast] [--export-cmake <dir>] [--json]");
     eprintln!("  dedex jni-xrefs <file.apk> [--json]");
+    eprintln!("  dedex hybrid <file.apk> [--json]");
+    eprintln!("  dedex arsc <file.apk|resources.arsc> [--json]");
     eprintln!("  dedex verify <file.apk|dex> [--class <substring>] [--json]");
     eprintln!(
         "  dedex reverify <file.apk|dex> [--class <substring>] [--compiler-roundtrip] [--json]"
@@ -498,6 +505,85 @@ fn cmd_agent(target: &str, as_json: bool) -> ExitCode {
         }
         Err(e) => {
             eprintln!("Agent error: {e}");
+            ExitCode::from(3)
+        }
+    }
+}
+
+fn cmd_hybrid(target: &str, as_json: bool) -> ExitCode {
+    let source = match ByteSource::from_file(Path::new(target)) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("Error opening '{target}': {e}");
+            return ExitCode::from(3);
+        }
+    };
+    let Ok(zip) = LenientZip::parse(source.as_bytes()) else {
+        eprintln!("hybrid requires an APK/ZIP archive.");
+        return ExitCode::from(3);
+    };
+    let report = inspect_hybrid_apk(&zip, &BudgetConfig::default());
+    if as_json {
+        if let Ok(json) = serde_json::to_string_pretty(&report) {
+            println!("{json}");
+        }
+    } else {
+        println!(
+            "Hybrid: flutter={} hermes={} il2cpp={} xamarin={} webview={}",
+            report.flutter.is_some(),
+            report.hermes.is_some(),
+            report.il2cpp.is_some(),
+            report.xamarin_assemblies.len(),
+            report.webview_assets.len()
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+fn cmd_arsc(target: &str, as_json: bool) -> ExitCode {
+    let source = match ByteSource::from_file(Path::new(target)) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("Error opening '{target}': {e}");
+            return ExitCode::from(3);
+        }
+    };
+    let bytes = source.as_bytes();
+    let arsc_buf = if let Ok(zip) = LenientZip::parse(bytes) {
+        let Some(entry) = zip.find_entry("resources.arsc") else {
+            eprintln!("No resources.arsc entry found in archive.");
+            return ExitCode::from(3);
+        };
+        match zip.read_entry(entry, &BudgetConfig::default()) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("Error reading resources.arsc: {e}");
+                return ExitCode::from(3);
+            }
+        }
+    } else {
+        bytes.to_vec()
+    };
+
+    match ResourceTable::parse(&arsc_buf) {
+        Ok(table) => {
+            if as_json {
+                if let Ok(json) = serde_json::to_string_pretty(&table.entries) {
+                    println!("{json}");
+                }
+            } else {
+                println!(
+                    "Parsed {} resource entries from resources.arsc",
+                    table.entries.len()
+                );
+                for (id, entry) in table.entries.iter().take(30) {
+                    println!("  {id:#010x} -> {}/{}", entry.type_name, entry.key_name);
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("ARSC parse error: {e}");
             ExitCode::from(3)
         }
     }

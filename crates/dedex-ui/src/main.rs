@@ -191,6 +191,103 @@ struct LoadedPackagePayload {
     project_tree: FileTreeNode,
 }
 
+fn render_visual_cfg(ui: &mut egui::Ui, dot: &str, dark_mode: bool) {
+    let mut nodes: Vec<(usize, String)> = Vec::new();
+    let mut edges: Vec<(usize, usize)> = Vec::new();
+    for line in dot.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix('B') {
+            if let Some((id_s, rhs)) = rest.split_once(" [label=\"") {
+                if let Ok(id) = id_s.trim().parse::<usize>() {
+                    let lbl = rhs.trim_end_matches("\"];").to_string();
+                    nodes.push((id, lbl));
+                }
+            } else if let Some((src_s, dst_part)) = rest.split_once(" -> B") {
+                if let (Ok(src), Ok(dst)) = (
+                    src_s.trim().parse::<usize>(),
+                    dst_part.trim_end_matches(';').trim().parse::<usize>(),
+                ) {
+                    edges.push((src, dst));
+                }
+            }
+        }
+    }
+    if nodes.is_empty() {
+        return;
+    }
+    let cols = 2usize;
+    let rows = nodes.len().min(12).div_ceil(cols).max(1);
+    let box_w = ((ui.available_width() - 24.0) / cols as f32).clamp(110.0, 200.0);
+    let box_h = 34.0_f32;
+    let gap_x = 14.0_f32;
+    let gap_y = 22.0_f32;
+    let total_h = (rows as f32) * (box_h + gap_y) + 12.0;
+
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width().max(240.0), total_h),
+        egui::Sense::hover(),
+    );
+    let painter = ui.painter_at(rect);
+    let bg = if dark_mode {
+        egui::Color32::from_rgb(20, 24, 31)
+    } else {
+        egui::Color32::from_rgb(245, 247, 250)
+    };
+    let node_fill = if dark_mode {
+        egui::Color32::from_rgb(33, 41, 56)
+    } else {
+        egui::Color32::from_rgb(255, 255, 255)
+    };
+    let node_stroke = egui::Color32::from_rgb(56, 139, 253);
+    let edge_col = egui::Color32::from_rgb(130, 175, 235);
+    let txt_col = if dark_mode {
+        egui::Color32::from_rgb(230, 237, 243)
+    } else {
+        egui::Color32::from_rgb(24, 28, 36)
+    };
+
+    painter.rect_filled(rect, 6.0, bg);
+
+    let mut pos_map: HashMap<usize, egui::Rect> = HashMap::new();
+    for (idx, (id, _)) in nodes.iter().take(12).enumerate() {
+        let r = idx / cols;
+        let c = idx % cols;
+        let x = rect.min.x + 8.0 + (c as f32) * (box_w + gap_x);
+        let y = rect.min.y + 8.0 + (r as f32) * (box_h + gap_y);
+        pos_map.insert(
+            *id,
+            egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(box_w, box_h)),
+        );
+    }
+
+    for (src, dst) in &edges {
+        if let (Some(sr), Some(dr)) = (pos_map.get(src), pos_map.get(dst)) {
+            let p1 = egui::pos2(sr.center().x, sr.max.y);
+            let p2 = egui::pos2(dr.center().x, dr.min.y);
+            painter.line_segment([p1, p2], egui::Stroke::new(1.5_f32, edge_col));
+            painter.circle_filled(p2, 3.0, edge_col);
+        }
+    }
+
+    for (id, lbl) in nodes.iter().take(12) {
+        if let Some(nr) = pos_map.get(id) {
+            painter.rect_filled(*nr, 5.0, node_fill);
+            painter.rect_stroke(*nr, 5.0, egui::Stroke::new(1.0_f32, node_stroke));
+            let short_lbl = if lbl.len() > 26 { &lbl[..26] } else { lbl };
+            painter.text(
+                nr.center(),
+                egui::Align2::CENTER_CENTER,
+                short_lbl,
+                egui::FontId::monospace(10.5),
+                txt_col,
+            );
+        }
+    }
+    if nodes.len() > 12 {
+        ui.small(format!("Showing first 12 of {} CFG blocks.", nodes.len()));
+    }
+}
+
 /// Synchronized IDE workspace model.
 pub struct DedexApp {
     path_input: String,
@@ -1722,8 +1819,11 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
                             ui.label(job);
                             if let Some(dot) = &m.data.dot_cfg {
                                 ui.separator();
-                                ui.label("CFG (.dot):");
-                                ui.monospace(dot);
+                                ui.strong("Visual Control-Flow Graph:");
+                                render_visual_cfg(ui, dot, self.dark_mode);
+                                ui.collapsing("CFG (.dot source)", |ui| {
+                                    ui.monospace(dot);
+                                });
                             }
                         }
                     } else if let EditorTabContent::NativeOrFile { archive_path, .. } =
