@@ -36,7 +36,7 @@ use dedex_native::{
 use dedex_verify::{
     reverify_method_equivalence, verify_and_heal_method, DalvikMicroEmulator, MethodReverifyResult,
 };
-use dialogs::{show_dialog, ActiveDialog};
+use dialogs::{show_dialog, ActiveDialog, MarketplaceAction, MarketplaceTool};
 use eframe::egui;
 use project::{
     decompile_whole_package, export_dedex_project, export_gradle_project, import_dedex_project,
@@ -972,6 +972,71 @@ impl DedexApp {
         }
     }
 
+    fn handle_marketplace_action(&mut self, action: MarketplaceAction) {
+        match action {
+            MarketplaceAction::OpenUrl(url) => {
+                #[cfg(windows)]
+                self.spawn_bg_command(
+                    &format!("Open {url}"),
+                    "cmd",
+                    vec!["/C".into(), "start".into(), String::new(), url],
+                    10,
+                );
+                #[cfg(not(windows))]
+                self.spawn_bg_command("Open URL", "xdg-open", vec![url], 10);
+            }
+            MarketplaceAction::Download(tool) => {
+                self.download_marketplace_tool(tool);
+            }
+        }
+    }
+
+    fn download_marketplace_tool(&mut self, tool: MarketplaceTool) {
+        let dest_dir = format!("dedex_tools\\{}", tool.id);
+        let script = if let Some(zip_url) = tool.direct_zip_url {
+            format!(
+                "$ErrorActionPreference='Stop'; \
+                 New-Item -ItemType Directory -Force -Path '{dest_dir}' | Out-Null; \
+                 $outZip = Join-Path '{dest_dir}' '{id}.zip'; \
+                 Invoke-WebRequest -Uri '{zip_url}' -OutFile $outZip; \
+                 Expand-Archive -Path $outZip -DestinationPath '{dest_dir}' -Force; \
+                 Remove-Item $outZip -Force; \
+                 Write-Output 'Installed {name} into {dest_dir}'",
+                id = tool.id,
+                name = tool.name,
+            )
+        } else if let Some(repo) = tool.github_repo {
+            let ext = tool.asset_ext;
+            let expand = if ext == ".zip" {
+                format!(
+                    "Expand-Archive -Path $outFile -DestinationPath '{dest_dir}' -Force; Remove-Item $outFile -Force;"
+                )
+            } else {
+                String::new()
+            };
+            format!(
+                "$ErrorActionPreference='Stop'; \
+                 New-Item -ItemType Directory -Force -Path '{dest_dir}' | Out-Null; \
+                 $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/{repo}/releases/latest' -Headers @{{ 'User-Agent' = 'DeDex-IDE' }}; \
+                 $asset = $rel.assets | Where-Object {{ $_.name -like '*{ext}' }} | Select-Object -First 1; \
+                 if (-not $asset) {{ throw 'No matching {ext} release asset found for {repo}' }}; \
+                 $outFile = Join-Path '{dest_dir}' $asset.name; \
+                 Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $outFile; \
+                 {expand} \
+                 Write-Output ('Installed ' + $asset.name + ' into {dest_dir}')",
+            )
+        } else {
+            return;
+        };
+
+        self.spawn_bg_command(
+            &format!("Download {}", tool.name),
+            "powershell",
+            vec!["-NoProfile".into(), "-Command".into(), script],
+            180,
+        );
+    }
+
     fn export_current_java(&mut self) {
         let Some(tab) = self.active_tab().cloned() else {
             self.status_msg = "Nothing to export — select a class or file first.".to_string();
@@ -1780,6 +1845,14 @@ impl eframe::App for DedexApp {
                 });
 
                 ui.menu_button("🔌 Plugins", |ui| {
+                    if ui
+                        .button("🛒 Marketplace (Decompilers & Tools)...")
+                        .clicked()
+                    {
+                        self.active_dialog = ActiveDialog::Marketplace;
+                        ui.close_menu();
+                    }
+                    ui.separator();
                     if ui.button("🤖 MCP Server & RAA Bridge Config...").clicked() {
                         self.active_dialog = ActiveDialog::McpAndPlugins;
                         ui.close_menu();
@@ -2177,7 +2250,7 @@ impl eframe::App for DedexApp {
             }
         });
 
-        show_dialog(
+        let mkt_action = show_dialog(
             ctx,
             &mut self.active_dialog,
             &mut self.max_insns,
@@ -2188,6 +2261,9 @@ impl eframe::App for DedexApp {
             &mut self.status_msg,
             self.icon_tex.as_ref(),
         );
+        if let Some(act) = mkt_action {
+            self.handle_marketplace_action(act);
+        }
     }
 }
 
