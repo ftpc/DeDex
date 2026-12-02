@@ -36,16 +36,40 @@ pub fn parse_il2cpp_metadata(data: &[u8]) -> Result<Il2CppMetadataInfo> {
     }
 
     let version = read_u32(4);
+    let string_literal_off = read_u32(8) as usize;
     let string_literal_size = read_u32(12) as usize;
     let string_literal_data_off = read_u32(16) as usize;
     let string_literal_data_size = read_u32(20) as usize;
 
-    // Method & TypeDefinition counts sit at standard offsets in v24-v31 headers
-    let method_def_size = read_u32(108) as usize;
-    let type_def_size = read_u32(164) as usize;
+    let (method_size_off, type_size_off) = if version >= 29 {
+        (100usize, 156usize)
+    } else {
+        (108usize, 164usize)
+    };
+    let method_def_size = read_u32(method_size_off) as usize;
+    let type_def_size = read_u32(type_size_off) as usize;
 
     let mut sample_strings = Vec::new();
-    if string_literal_data_off < data.len() {
+    let literal_count = string_literal_size / 8;
+    if string_literal_off + string_literal_size <= data.len()
+        && string_literal_data_off < data.len()
+        && literal_count > 0
+    {
+        for i in 0..literal_count.min(32) {
+            let entry_off = string_literal_off + i * 8;
+            let len = read_u32(entry_off) as usize;
+            let data_idx = read_u32(entry_off + 4) as usize;
+            let s_start = string_literal_data_off.saturating_add(data_idx);
+            let s_end = s_start.saturating_add(len).min(data.len());
+            if s_start < s_end && len <= 4096 {
+                let s = String::from_utf8_lossy(&data[s_start..s_end]).into_owned();
+                if !s.is_empty() {
+                    sample_strings.push(s);
+                }
+            }
+        }
+    }
+    if sample_strings.is_empty() && string_literal_data_off < data.len() {
         let end = string_literal_data_off
             .saturating_add(string_literal_data_size)
             .min(data.len());
@@ -55,7 +79,7 @@ pub fn parse_il2cpp_metadata(data: &[u8]) -> Result<Il2CppMetadataInfo> {
 
     Ok(Il2CppMetadataInfo {
         version,
-        string_literal_count: string_literal_size / 8,
+        string_literal_count: literal_count,
         type_def_count: type_def_size / 88,
         method_def_count: method_def_size / 32,
         sample_strings,

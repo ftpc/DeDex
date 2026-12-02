@@ -3,7 +3,9 @@
 #[cfg(feature = "python")]
 pub mod python;
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use dedex_container::{decode_axml, LenientZip};
 use dedex_core::{BudgetConfig, ByteSource, Result};
@@ -60,6 +62,31 @@ impl PluginRegistry {
     }
 }
 
+static DEX_CACHE: OnceLock<Mutex<HashMap<PathBuf, Vec<Vec<u8>>>>> = OnceLock::new();
+
+fn cached_dex_buffers(path: &Path) -> Result<Vec<Vec<u8>>> {
+    let cache = DEX_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(bufs) = guard.get(path) {
+            return Ok(bufs.clone());
+        }
+    }
+    let source = ByteSource::from_file(path)?;
+    let bytes = source.as_bytes();
+    let budget = BudgetConfig::default();
+    let zip = LenientZip::parse(bytes)?;
+    let mut bufs = Vec::new();
+    for entry in zip.dex_entries() {
+        if let Ok(raw) = zip.read_entry(entry, &budget) {
+            bufs.push(raw);
+        }
+    }
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(path.to_path_buf(), bufs.clone());
+    }
+    Ok(bufs)
+}
+
 /// High-level RAA integration bridge (`import dedex` / JSON FFI).
 pub struct RaaBridge;
 
@@ -75,12 +102,11 @@ impl RaaBridge {
             .and_then(|e| zip.read_entry(e, &budget).ok())
             .and_then(|raw| decode_axml(&raw).ok());
 
+        let dex_bufs = cached_dex_buffers(path)?;
         let mut class_count = 0usize;
-        for entry in zip.dex_entries() {
-            if let Ok(raw) = zip.read_entry(entry, &budget) {
-                if let Ok(dex) = DexFile::parse(&raw) {
-                    class_count += dex.class_count() as usize;
-                }
+        for raw in &dex_bufs {
+            if let Ok(dex) = DexFile::parse(raw) {
+                class_count += dex.class_count() as usize;
             }
         }
 
@@ -91,21 +117,38 @@ impl RaaBridge {
         .to_string())
     }
 
-    /// Decompiles a matching class and returns JSON for RAA.
-    pub fn decompile_class_json(path: &Path, class_descriptor: &str) -> Result<String> {
-        let source = ByteSource::from_file(path)?;
-        let bytes = source.as_bytes();
-        let budget = BudgetConfig::default();
-        let zip = LenientZip::parse(bytes)?;
-        for entry in zip.dex_entries() {
-            if let Ok(raw) = zip.read_entry(entry, &budget) {
-                if let Ok(dex) = DexFile::parse(&raw) {
-                    for i in 0..dex.class_count() {
-                        if let Ok(outline) = dex.class_outline(i) {
-                            if outline.descriptor == class_descriptor {
-                                let cls = decompile_class(&dex, &outline, &budget);
-                                return Ok(serde_json::to_string(&cls).unwrap_or_default());
+    /// Searches class descriptors in a cached APK and returns JSON.
+    pub fn search_classes_json(path: &Path, query: &str, limit: usize) -> Result<String> {
+        let dex_bufs = cached_dex_buffers(path)?;
+        let mut matches = Vec::new();
+        for raw in &dex_bufs {
+            if let Ok(dex) = DexFile::parse(raw) {
+                for i in 0..dex.class_count() {
+                    if let Ok(outline) = dex.class_outline(i) {
+                        if outline.descriptor.contains(query) {
+                            matches.push(outline.descriptor);
+                            if matches.len() >= limit {
+                                return Ok(serde_json::to_string(&matches).unwrap_or_default());
                             }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(serde_json::to_string(&matches).unwrap_or_default())
+    }
+
+    /// Decompiles a matching class (using cached DEX buffers) and returns JSON for RAA.
+    pub fn decompile_class_json(path: &Path, class_descriptor: &str) -> Result<String> {
+        let budget = BudgetConfig::default();
+        let dex_bufs = cached_dex_buffers(path)?;
+        for raw in &dex_bufs {
+            if let Ok(dex) = DexFile::parse(raw) {
+                for i in 0..dex.class_count() {
+                    if let Ok(outline) = dex.class_outline(i) {
+                        if outline.descriptor == class_descriptor {
+                            let cls = decompile_class(&dex, &outline, &budget);
+                            return Ok(serde_json::to_string(&cls).unwrap_or_default());
                         }
                     }
                 }

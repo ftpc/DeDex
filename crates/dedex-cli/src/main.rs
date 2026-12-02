@@ -95,7 +95,11 @@ fn main() -> ExitCode {
                 .windows(2)
                 .find(|w| w[0] == "--class")
                 .map(|w| w[1].as_str());
-            cmd_decomp(target, class_filter, as_json)
+            let out_dir = args
+                .windows(2)
+                .find(|w| w[0] == "--out")
+                .map(|w| w[1].as_str());
+            cmd_decomp(target, class_filter, out_dir, as_json)
         }
         "native" => {
             let lib_filter = args
@@ -367,29 +371,54 @@ fn cmd_verify(target: &str, class_filter: Option<&str>, as_json: bool) -> ExitCo
         }
     };
     let bytes = source.as_bytes();
+    let kind = detect_file_kind(bytes, Some(target));
     let budget = BudgetConfig::default();
     let mut verified_classes = Vec::new();
+    let mut dex_buffers: Vec<Vec<u8>> = Vec::new();
 
-    if let Ok(zip) = LenientZip::parse(bytes) {
-        for entry in zip.dex_entries() {
-            if let Ok(raw) = zip.read_entry(entry, &budget) {
-                if let Ok(dex) = DexFile::parse(&raw) {
-                    for i in 0..dex.class_count() {
-                        if let Ok(outline) = dex.class_outline(i) {
-                            if let Some(f) = class_filter {
-                                if !outline.descriptor.contains(f) {
-                                    continue;
-                                }
-                            }
-                            let mut cls = decompile_class(&dex, &outline, &budget);
-                            cls.methods = cls
-                                .methods
-                                .into_iter()
-                                .map(|m| verify_and_heal_method(m, None))
-                                .collect();
-                            verified_classes.push(cls);
+    match kind {
+        AndroidFileKind::Apk
+        | AndroidFileKind::Aab
+        | AndroidFileKind::Xapk
+        | AndroidFileKind::Apks
+        | AndroidFileKind::Apex => {
+            if let Ok(zip) = LenientZip::parse(bytes) {
+                for entry in zip.dex_entries() {
+                    if let Ok(raw) = zip.read_entry(entry, &budget) {
+                        dex_buffers.push(raw);
+                    }
+                }
+            }
+        }
+        AndroidFileKind::Dex | AndroidFileKind::Cdex => {
+            dex_buffers.push(bytes.to_vec());
+        }
+        AndroidFileKind::Vdex | AndroidFileKind::Odex | AndroidFileKind::Oat => {
+            if let Ok(slices) = extract_embedded_dex_slices(bytes) {
+                for s in slices {
+                    dex_buffers.push(bytes[s.offset..s.offset + s.size].to_vec());
+                }
+            }
+        }
+        _ => {}
+    }
+
+    for raw in &dex_buffers {
+        if let Ok(dex) = DexFile::parse(raw) {
+            for i in 0..dex.class_count() {
+                if let Ok(outline) = dex.class_outline(i) {
+                    if let Some(f) = class_filter {
+                        if !outline.descriptor.contains(f) {
+                            continue;
                         }
                     }
+                    let mut cls = decompile_class(&dex, &outline, &budget);
+                    cls.methods = cls
+                        .methods
+                        .into_iter()
+                        .map(|m| verify_and_heal_method(m, None))
+                        .collect();
+                    verified_classes.push(cls);
                 }
             }
         }
@@ -493,6 +522,7 @@ fn cmd_native(
     let kind = detect_file_kind(bytes, Some(target));
     let budget = BudgetConfig::default();
 
+    let mut dex_buffers: Vec<Vec<u8>> = Vec::new();
     let mut lib_buffers: Vec<(String, Vec<u8>)> = Vec::new();
     match kind {
         AndroidFileKind::ElfSo => {
@@ -503,6 +533,11 @@ fn cmd_native(
         | AndroidFileKind::Apks
         | AndroidFileKind::Apex => {
             if let Ok(zip) = LenientZip::parse(bytes) {
+                for entry in zip.dex_entries() {
+                    if let Ok(buf) = zip.read_entry(entry, &budget) {
+                        dex_buffers.push(buf);
+                    }
+                }
                 for entry in zip.native_lib_entries() {
                     if let Some(lf) = lib_filter {
                         if !entry.name.contains(lf) {
@@ -521,8 +556,32 @@ fn cmd_native(
         }
     }
 
+    let jni_sig_map: std::collections::HashMap<String, String> = if !dex_buffers.is_empty() {
+        let parsed_dex: Vec<DexFile<'_>> = dex_buffers
+            .iter()
+            .filter_map(|b| DexFile::parse(b).ok())
+            .collect();
+        let dex_refs: Vec<&DexFile<'_>> = parsed_dex.iter().collect();
+        let parsed_libs: Vec<(String, ElfFile<'_>)> = lib_buffers
+            .iter()
+            .filter_map(|(n, b)| ElfFile::parse(b).ok().map(|e| (n.clone(), e)))
+            .collect();
+        let lib_refs: Vec<(&str, &ElfFile<'_>)> =
+            parsed_libs.iter().map(|(n, e)| (n.as_str(), e)).collect();
+        resolve_jni_xrefs(&dex_refs, &lib_refs)
+            .into_iter()
+            .filter_map(|x| x.matched_symbol.map(|sym| (sym, x.c_signature)))
+            .collect()
+    } else {
+        std::collections::HashMap::new()
+    };
+
+    type NativeLibExport = (
+        String,
+        Vec<(dedex_native::NativeFunctionHir, Option<String>)>,
+    );
     let mut outputs = Vec::new();
-    let mut per_lib: Vec<(String, Vec<dedex_native::NativeFunctionHir>)> = Vec::new();
+    let mut per_lib: Vec<NativeLibExport> = Vec::new();
     for (lib_name, buf) in &lib_buffers {
         if let Ok(elf) = ElfFile::parse(buf) {
             let mut lib_fns = Vec::new();
@@ -535,8 +594,9 @@ fn cmd_native(
                         continue;
                     }
                 }
-                let art = decompile_native_symbol_with_mode(&elf, sym, None, &budget, mode);
-                lib_fns.push(art.data.clone());
+                let sig = jni_sig_map.get(&sym.name).map(String::as_str);
+                let art = decompile_native_symbol_with_mode(&elf, sym, sig, &budget, mode);
+                lib_fns.push((art.data.clone(), sig.map(str::to_string)));
                 outputs.push(art);
             }
             if !lib_fns.is_empty() {
@@ -565,7 +625,7 @@ fn cmd_native(
                 stem
             });
             let refs: Vec<(&dedex_native::NativeFunctionHir, Option<&str>)> =
-                fns.iter().map(|f| (f, None)).collect();
+                fns.iter().map(|(f, sig)| (f, sig.as_deref())).collect();
             let proj = emit_cmake_jni_project(lib_name, &refs);
             let lib_dir = if per_lib.len() > 1 {
                 out_dir.join(&c_stem)
@@ -656,7 +716,12 @@ fn cmd_jni_xrefs(target: &str, as_json: bool) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn cmd_decomp(target: &str, class_filter: Option<&str>, as_json: bool) -> ExitCode {
+fn cmd_decomp(
+    target: &str,
+    class_filter: Option<&str>,
+    out_dir: Option<&str>,
+    as_json: bool,
+) -> ExitCode {
     let source = match ByteSource::from_file(Path::new(target)) {
         Ok(s) => s,
         Err(e) => {
@@ -717,6 +782,32 @@ fn cmd_decomp(target: &str, class_filter: Option<&str>, as_json: bool) -> ExitCo
                 })
                 .collect();
             classes.extend(decompiled);
+        }
+    }
+
+    if let Some(dir) = out_dir {
+        let root = Path::new(dir);
+        let mut written = 0usize;
+        for cls in &classes {
+            let rel = format!("{}.java", cls.java_name.replace('.', "/"));
+            if let Ok(dest) = dedex_core::sanitize_export_path(root, &rel) {
+                if let Some(parent) = dest.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let mut src = format!("// Class: {}\n", cls.java_name);
+                for m in &cls.methods {
+                    src.push_str(&format!(
+                        "// Tier: {:?} | Verification: {:?}\n{}\n",
+                        m.tier_used, m.verification_status, m.data.code
+                    ));
+                }
+                if std::fs::write(&dest, src).is_ok() {
+                    written += 1;
+                }
+            }
+        }
+        if !as_json {
+            println!("Exported {written} Java file(s) to {}", root.display());
         }
     }
 
