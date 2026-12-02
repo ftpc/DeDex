@@ -1,6 +1,12 @@
 //! Multi-tab integrated Terminal (DeDex CLI, CMD, PowerShell) & Android ADB runner.
 
-use std::process::Command;
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 
 /// Kind of terminal tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,12 +179,107 @@ fn run_dedex_cli_command(cmd_line: &str) -> String {
     }
 }
 
-/// Runs a shell or ADB/Gradle executable and returns combined stdout/stderr.
-pub fn run_shell(program: &str, args: &[&str]) -> String {
-    match Command::new(program).args(args).output() {
-        Ok(out) => format_output(&out),
-        Err(e) => format!("Failed to run '{program}': {e}"),
+/// Runs a shell or ADB/Gradle executable with a hard timeout so it never hangs the UI.
+pub fn run_shell_with_timeout(program: &str, args: &[&str], timeout: Duration) -> String {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return format!("Failed to run '{program}': {e}"),
+    };
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || -> Vec<u8> {
+        let mut buf = Vec::new();
+        if let Some(mut p) = stdout_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || -> Vec<u8> {
+        let mut buf = Vec::new();
+        if let Some(mut p) = stderr_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let start = Instant::now();
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => break None,
+        }
+    };
+
+    let stdout_bytes = out_handle.join().unwrap_or_default();
+    let stderr_bytes = err_handle.join().unwrap_or_default();
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
+    let stderr = String::from_utf8_lossy(&stderr_bytes);
+
+    let mut combined = String::new();
+    if !stdout.is_empty() {
+        combined.push_str(&stdout);
     }
+    if !stderr.is_empty() {
+        if !combined.is_empty() && !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        combined.push_str(&stderr);
+    }
+    if timed_out {
+        if !combined.is_empty() && !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        combined.push_str(&format!(
+            "[Timed out after {}s — check that ADB/device is connected and authorized]",
+            timeout.as_secs()
+        ));
+    } else if combined.is_empty() {
+        if let Some(st) = status {
+            combined = format!("[exited with {st}]");
+        } else {
+            combined = "[process terminated]".to_string();
+        }
+    }
+    combined
+}
+
+/// Runs a shell or ADB/Gradle executable with a default 15s timeout.
+pub fn run_shell(program: &str, args: &[&str]) -> String {
+    run_shell_with_timeout(program, args, Duration::from_secs(15))
+}
+
+/// Spawns a shell/ADB/Gradle command in a background thread and sends `(title, output)` on completion.
+pub fn spawn_shell_task(
+    tx: mpsc::Sender<(String, String)>,
+    title: String,
+    program: String,
+    args: Vec<String>,
+    timeout_secs: u64,
+) {
+    std::thread::spawn(move || {
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = run_shell_with_timeout(&program, &arg_refs, Duration::from_secs(timeout_secs));
+        let _ = tx.send((title, out));
+    });
 }
 
 fn format_output(out: &std::process::Output) -> String {

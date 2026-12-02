@@ -8,7 +8,8 @@ mod terminal;
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
 
 use dedex_agent::cve_scan::scan_rodata_advisories;
 use dedex_agent::playbook::{run_security_playbook, AuditFinding};
@@ -43,7 +44,7 @@ use project::{
 };
 use serde::{Deserialize, Serialize};
 use syntax::highlight_code;
-use terminal::{pick_android_file_windows, run_shell, ConsolePanelState, TerminalKind};
+use terminal::{pick_android_file_windows, spawn_shell_task, ConsolePanelState, TerminalKind};
 
 const ICON_PNG: &[u8] = include_bytes!("../../../images/icon.png");
 
@@ -210,10 +211,14 @@ pub struct DedexApp {
     proguard_map: Option<ProguardMapping>,
     adb_path: String,
     console: ConsolePanelState,
+    bg_tx: mpsc::Sender<(String, String)>,
+    bg_rx: mpsc::Receiver<(String, String)>,
+    bg_pending: usize,
 }
 
 impl Default for DedexApp {
     fn default() -> Self {
+        let (bg_tx, bg_rx) = mpsc::channel();
         let corpus_count = FailureCorpus::load(Path::new(".dedex/failure_corpus.json"))
             .map(|c| c.entries.len())
             .unwrap_or(0);
@@ -260,6 +265,9 @@ impl Default for DedexApp {
             proguard_map: None,
             adb_path: "adb".to_string(),
             console: ConsolePanelState::default(),
+            bg_tx,
+            bg_rx,
+            bg_pending: 0,
         }
     }
 }
@@ -892,39 +900,76 @@ impl DedexApp {
         }
     }
 
+    fn spawn_bg_command(
+        &mut self,
+        title: &str,
+        program: &str,
+        args: Vec<String>,
+        timeout_secs: u64,
+    ) {
+        self.bg_pending += 1;
+        self.status_msg = format!("Running {title}...");
+        spawn_shell_task(
+            self.bg_tx.clone(),
+            title.to_string(),
+            program.to_string(),
+            args,
+            timeout_secs,
+        );
+    }
+
     fn run_adb_devices(&mut self) {
-        let out = run_shell(&self.adb_path, &["devices", "-l"]);
-        self.console.log_to_console("ADB Devices", &out);
+        self.spawn_bg_command(
+            "ADB Devices",
+            &self.adb_path.clone(),
+            vec!["devices".into(), "-l".into()],
+            10,
+        );
     }
 
     fn run_adb_install(&mut self) {
-        let target = self.path_input.trim().trim_matches('"');
+        let target = self.path_input.trim().trim_matches('"').to_string();
         if target.is_empty() {
             self.status_msg = "Open an .apk first before installing via ADB.".to_string();
             return;
         }
-        let out = run_shell(&self.adb_path, &["install", "-r", target]);
-        self.console
-            .log_to_console(&format!("ADB Install {target}"), &out);
+        self.spawn_bg_command(
+            &format!("ADB Install {target}"),
+            &self.adb_path.clone(),
+            vec!["install".into(), "-r".into(), target],
+            60,
+        );
     }
 
     fn run_adb_logcat(&mut self) {
-        let out = run_shell(&self.adb_path, &["logcat", "-d", "-t", "80"]);
-        self.console
-            .log_to_console("ADB Logcat (last 80 lines)", &out);
+        self.spawn_bg_command(
+            "ADB Logcat (last 80 lines)",
+            &self.adb_path.clone(),
+            vec!["logcat".into(), "-d".into(), "-t".into(), "80".into()],
+            10,
+        );
     }
 
     fn run_gradle_build(&mut self) {
         let gradlew = Path::new("dedex_export_gradle").join("gradlew.bat");
-        let out = if gradlew.exists() {
-            run_shell(&gradlew.display().to_string(), &["assembleDebug"])
+        if gradlew.exists() {
+            self.spawn_bg_command(
+                "Android Gradle Build",
+                &gradlew.display().to_string(),
+                vec!["assembleDebug".into()],
+                120,
+            );
         } else {
-            run_shell(
+            self.spawn_bg_command(
+                "Android Gradle Build",
                 "cmd",
-                &["/C", "cd dedex_export_gradle && gradle assembleDebug"],
-            )
-        };
-        self.console.log_to_console("Android Gradle Build", &out);
+                vec![
+                    "/C".into(),
+                    "cd dedex_export_gradle && gradle assembleDebug".into(),
+                ],
+                120,
+            );
+        }
     }
 
     fn export_current_java(&mut self) {
@@ -1406,6 +1451,14 @@ impl DedexApp {
 
 impl eframe::App for DedexApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        while let Ok((title, out)) = self.bg_rx.try_recv() {
+            self.bg_pending = self.bg_pending.saturating_sub(1);
+            self.console.log_to_console(&title, &out);
+            self.status_msg = format!("Finished: {title}");
+        }
+        if self.bg_pending > 0 {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
         if self.icon_tex.is_none() {
             if let Ok(img) = image::load_from_memory(ICON_PNG) {
                 let rgba = img.to_rgba8();
