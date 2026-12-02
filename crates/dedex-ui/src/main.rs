@@ -48,7 +48,7 @@ use project::{
     DedexProject,
 };
 use serde::{Deserialize, Serialize};
-use syntax::highlight_code;
+use syntax::{highlight_code, highlight_for_path, SyntaxLanguage};
 use terminal::{
     pick_android_file_windows, spawn_progress_task, spawn_shell_task, ConsolePanelState,
     ProgressMsg, TerminalKind,
@@ -191,6 +191,212 @@ struct LoadedPackagePayload {
     loaded_archive_raw: Option<Vec<u8>>,
     symbol_index: SymbolIndex,
     project_tree: FileTreeNode,
+}
+
+fn render_code_viewer(
+    ui: &mut egui::Ui,
+    code: &str,
+    path: &str,
+    dark_mode: bool,
+    line_numbers: bool,
+    word_wrap: bool,
+    find_query: &str,
+) {
+    let scroll = if word_wrap {
+        egui::ScrollArea::vertical()
+    } else {
+        egui::ScrollArea::both()
+    };
+    scroll.show(ui, |ui| {
+        if !find_query.is_empty() {
+            let q = find_query.to_ascii_lowercase();
+            let matching_lines: Vec<usize> = code
+                .lines()
+                .enumerate()
+                .filter_map(|(idx, l)| {
+                    if l.to_ascii_lowercase().contains(&q) {
+                        Some(idx + 1)
+                    } else {
+                        None
+                    }
+                })
+                .take(20)
+                .collect();
+            if !matching_lines.is_empty() {
+                ui.small(format!(
+                    "Matching lines: {}",
+                    matching_lines
+                        .iter()
+                        .map(|n| n.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+        }
+        ui.horizontal_top(|ui| {
+            if line_numbers {
+                let line_count = code.lines().count().max(1);
+                let mut gutter = String::with_capacity(line_count * 5);
+                for n in 1..=line_count {
+                    gutter.push_str(&format!("{n:>4}\n"));
+                }
+                let gutter_col = if dark_mode {
+                    egui::Color32::from_rgb(110, 118, 129)
+                } else {
+                    egui::Color32::from_rgb(120, 128, 138)
+                };
+                ui.label(
+                    egui::RichText::new(gutter)
+                        .font(egui::FontId::monospace(13.0))
+                        .color(gutter_col),
+                );
+                ui.separator();
+            }
+            let mut job = highlight_for_path(code, path, dark_mode);
+            if !word_wrap {
+                job.wrap.max_width = f32::INFINITY;
+            }
+            ui.label(job);
+        });
+    });
+}
+
+fn render_highlighted_editor(
+    ui: &mut egui::Ui,
+    code: &mut String,
+    path: &str,
+    dark_mode: bool,
+    word_wrap: bool,
+) {
+    let path_owned = path.to_string();
+    let mut layouter = |ui: &egui::Ui, text: &str, wrap_width: f32| {
+        let mut job = highlight_for_path(text, &path_owned, dark_mode);
+        job.wrap.max_width = if word_wrap { wrap_width } else { f32::INFINITY };
+        ui.fonts(|f| f.layout_job(job))
+    };
+    let scroll = if word_wrap {
+        egui::ScrollArea::vertical()
+    } else {
+        egui::ScrollArea::both()
+    };
+    scroll.show(ui, |ui| {
+        ui.add_sized(
+            ui.available_size(),
+            egui::TextEdit::multiline(code)
+                .font(egui::TextStyle::Monospace)
+                .code_editor()
+                .layouter(&mut layouter),
+        );
+    });
+}
+
+fn render_csv_table(ui: &mut egui::Ui, csv_text: &str, dark_mode: bool) {
+    let delim = if csv_text.lines().next().is_some_and(|l| l.contains('\t')) {
+        '\t'
+    } else {
+        ','
+    };
+    let header_col = if dark_mode {
+        egui::Color32::from_rgb(156, 220, 254)
+    } else {
+        egui::Color32::from_rgb(4, 81, 165)
+    };
+    egui::ScrollArea::both().show(ui, |ui| {
+        egui::Grid::new("csv_table_grid")
+            .striped(true)
+            .spacing([14.0, 4.0])
+            .show(ui, |ui| {
+                for (r_idx, line) in csv_text.lines().take(500).enumerate() {
+                    let cells = split_csv_row(line, delim);
+                    for cell in cells {
+                        if r_idx == 0 {
+                            ui.label(egui::RichText::new(cell).strong().color(header_col));
+                        } else {
+                            ui.monospace(cell);
+                        }
+                    }
+                    ui.end_row();
+                }
+            });
+    });
+}
+
+fn split_csv_row(line: &str, delim: char) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    for ch in line.chars() {
+        if ch == '"' {
+            in_quotes = !in_quotes;
+        } else if ch == delim && !in_quotes {
+            out.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(ch);
+        }
+    }
+    out.push(cur);
+    out
+}
+
+fn format_java_class_preview(raw: &[u8], path: &str) -> String {
+    if raw.len() < 10 || &raw[0..4] != b"\xca\xfe\xba\xbe" {
+        return format!(
+            "// Not a valid Java .class file: {path} ({} bytes)\n",
+            raw.len()
+        );
+    }
+    let minor = u16::from_be_bytes([raw[4], raw[5]]);
+    let major = u16::from_be_bytes([raw[6], raw[7]]);
+    let cp_count = u16::from_be_bytes([raw[8], raw[9]]);
+    let java_ver = match major {
+        45 => "Java 1.1",
+        49 => "Java 5",
+        50 => "Java 6",
+        51 => "Java 7",
+        52 => "Java 8",
+        55 => "Java 11",
+        61 => "Java 17",
+        65 => "Java 21",
+        _ => "Java bytecode",
+    };
+
+    let mut out = format!(
+        "// Java Classfile: {path}\n// Version: {major}.{minor} ({java_ver}) | Constant Pool Entries: {cp_count}\n// Note: Switch Decompiler to JD-GUI / JADX or inspect constant pool strings below:\n\n"
+    );
+    let mut cur = 10usize;
+    let mut idx = 1u16;
+    while idx < cp_count && cur < raw.len() {
+        let tag = raw[cur];
+        cur += 1;
+        match tag {
+            1 => {
+                if cur + 2 > raw.len() {
+                    break;
+                }
+                let len = u16::from_be_bytes([raw[cur], raw[cur + 1]]) as usize;
+                cur += 2;
+                let end = cur.saturating_add(len).min(raw.len());
+                let s = String::from_utf8_lossy(&raw[cur..end]);
+                if !s.is_empty() {
+                    out.push_str(&format!(
+                        "const #{idx:<4} = Utf8       \"{}\"\n",
+                        s.escape_default()
+                    ));
+                }
+                cur = end;
+            }
+            3 | 4 | 9 | 10 | 11 | 12 | 17 | 18 => cur = cur.saturating_add(4),
+            5 | 6 => {
+                cur = cur.saturating_add(8);
+                idx += 1;
+            }
+            7 | 8 | 16 | 19 | 20 => cur = cur.saturating_add(2),
+            15 => cur = cur.saturating_add(3),
+            _ => break,
+        }
+        idx += 1;
+    }
+    out
 }
 
 fn collect_dir_files(dir: &Path, out: &mut Vec<String>, depth: u8) {
@@ -348,6 +554,12 @@ pub struct DedexApp {
     dark_mode: bool,
     active_dialog: ActiveDialog,
     focus_search_next: bool,
+    show_editor_find: bool,
+    editor_find_query: String,
+    editor_line_numbers: bool,
+    editor_word_wrap: bool,
+    csv_table_mode: bool,
+    editor_edit_mode: bool,
     max_insns: usize,
     max_blocks: usize,
     corpus_count: usize,
@@ -416,6 +628,12 @@ impl Default for DedexApp {
             dark_mode: true,
             active_dialog: ActiveDialog::None,
             focus_search_next: false,
+            show_editor_find: false,
+            editor_find_query: String::new(),
+            editor_line_numbers: true,
+            editor_word_wrap: false,
+            csv_table_mode: true,
+            editor_edit_mode: false,
             max_insns: 250_000,
             max_blocks: 32_768,
             corpus_count,
@@ -476,6 +694,26 @@ impl DedexApp {
         }
         if p.ends_with(".dedex.json") {
             self.import_project_from_input();
+            return;
+        }
+        let lower_p = p.to_ascii_lowercase();
+        let is_standalone_viewer = lower_p.ends_with(".csv")
+            || lower_p.ends_with(".tsv")
+            || lower_p.ends_with(".html")
+            || lower_p.ends_with(".htm")
+            || lower_p.ends_with(".txt")
+            || lower_p.ends_with(".text")
+            || lower_p.ends_with(".java")
+            || lower_p.ends_with(".class")
+            || lower_p.ends_with(".json")
+            || lower_p.ends_with(".xml")
+            || lower_p.ends_with(".smali")
+            || lower_p.ends_with(".md")
+            || lower_p.ends_with(".log")
+            || lower_p.ends_with(".properties");
+        if is_standalone_viewer && Path::new(&p).is_file() {
+            self.open_archive_file(&p);
+            self.status_msg = format!("Opened file: {p}");
             return;
         }
         let budget = self.current_budget();
@@ -798,9 +1036,17 @@ impl DedexApp {
             return;
         }
 
-        let content = if file_path.starts_with("dedex_out") && Path::new(file_path).is_file() {
-            std::fs::read_to_string(file_path)
-                .unwrap_or_else(|e| format!("// Failed to read '{file_path}': {e}\n"))
+        let content = if (file_path.starts_with("dedex_out") || Path::new(file_path).is_file())
+            && Path::new(file_path).is_file()
+        {
+            if file_path.to_ascii_lowercase().ends_with(".class") {
+                std::fs::read(file_path)
+                    .map(|raw| format_java_class_preview(&raw, file_path))
+                    .unwrap_or_else(|e| format!("// Failed to read '{file_path}': {e}\n"))
+            } else {
+                std::fs::read_to_string(file_path)
+                    .unwrap_or_else(|e| format!("// Failed to read '{file_path}': {e}\n"))
+            }
         } else if file_path.ends_with("AndroidManifest.xml") {
             if let Some(mf) = &self.manifest {
                 mf.xml_text.clone()
@@ -816,6 +1062,8 @@ impl DedexApp {
                             decode_axml(&raw)
                                 .map(|m| m.xml_text)
                                 .unwrap_or_else(|_| String::from_utf8_lossy(&raw).into_owned())
+                        } else if file_path.to_ascii_lowercase().ends_with(".class") {
+                            format_java_class_preview(&raw, file_path)
                         } else if let Ok(text) = std::str::from_utf8(&raw) {
                             text.chars().take(120_000).collect()
                         } else {
@@ -2392,6 +2640,9 @@ impl eframe::App for DedexApp {
             if i.modifiers.ctrl && i.key_pressed(egui::Key::P) {
                 self.focus_search_next = true;
             }
+            if i.modifiers.ctrl && i.key_pressed(egui::Key::F) {
+                self.show_editor_find = !self.show_editor_find;
+            }
             if i.modifiers.ctrl && i.key_pressed(egui::Key::B) {
                 self.show_left_panel = !self.show_left_panel;
             }
@@ -3084,6 +3335,75 @@ impl eframe::App for DedexApp {
             let dark_mode = self.dark_mode;
             let mut trigger_single_decompile = false;
             let mut trigger_save_single = false;
+            let show_find = self.show_editor_find;
+            let find_query = self.editor_find_query.clone();
+            let line_numbers = self.editor_line_numbers;
+            let word_wrap = self.editor_word_wrap;
+            let csv_table_mode = self.csv_table_mode;
+            let edit_mode = self.editor_edit_mode;
+
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.editor_line_numbers, "# Lines");
+                ui.checkbox(&mut self.editor_word_wrap, "↩ Wrap");
+                if ui.selectable_label(self.show_editor_find, "🔎 Find (Ctrl+F)").clicked() {
+                    self.show_editor_find = !self.show_editor_find;
+                }
+                if let Some(tab) = self.open_tabs.get(self.active_center_tab) {
+                    if let EditorTabContent::NativeOrFile {
+                        archive_path,
+                        is_native_so,
+                        ..
+                    } = &tab.content
+                    {
+                        if !*is_native_so {
+                            ui.checkbox(&mut self.editor_edit_mode, "✏ Edit");
+                            if matches!(
+                                SyntaxLanguage::from_path(archive_path),
+                                SyntaxLanguage::Csv
+                            ) {
+                                ui.checkbox(&mut self.csv_table_mode, "📊 CSV Table");
+                            }
+                        }
+                    }
+                }
+            });
+            if show_find {
+                ui.horizontal(|ui| {
+                    ui.label("Find in file:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.editor_find_query)
+                            .desired_width(220.0)
+                            .hint_text("Search text..."),
+                    );
+                    if !self.editor_find_query.is_empty() {
+                        let q = self.editor_find_query.to_ascii_lowercase();
+                        let count = self
+                            .open_tabs
+                            .get(self.active_center_tab)
+                            .map(|t| match &t.content {
+                                EditorTabContent::DalvikClass {
+                                    decompiled,
+                                    selected_method_idx,
+                                    ..
+                                } => decompiled
+                                    .methods
+                                    .get(*selected_method_idx)
+                                    .map(|m| m.data.code.to_ascii_lowercase().matches(&q).count())
+                                    .unwrap_or(0),
+                                EditorTabContent::NativeOrFile { code, .. } => {
+                                    code.to_ascii_lowercase().matches(&q).count()
+                                }
+                            })
+                            .unwrap_or(0);
+                        ui.small(format!("{count} match(es)"));
+                    }
+                    if ui.small_button("✖").clicked() {
+                        self.show_editor_find = false;
+                    }
+                });
+            }
+            ui.separator();
+
             if let Some(tab) = self.open_tabs.get_mut(self.active_center_tab) {
                 match &mut tab.content {
                     EditorTabContent::DalvikClass {
@@ -3139,10 +3459,15 @@ impl eframe::App for DedexApp {
                             });
                             ui.separator();
                             if let Some(m) = decompiled.methods.get(*selected_method_idx) {
-                                egui::ScrollArea::vertical().show(ui, |ui| {
-                                    let job = highlight_code(&m.data.code, dark_mode);
-                                    ui.label(job);
-                                });
+                                render_code_viewer(
+                                    ui,
+                                    &m.data.code,
+                                    "method.java",
+                                    dark_mode,
+                                    line_numbers,
+                                    word_wrap,
+                                    &find_query,
+                                );
                             }
                         }
                     }
@@ -3151,8 +3476,10 @@ impl eframe::App for DedexApp {
                         code,
                         is_native_so,
                     } => {
+                        let lang = SyntaxLanguage::from_path(archive_path);
                         ui.horizontal_wrapped(|ui| {
                             ui.heading(archive_path.as_str());
+                            ui.small(format!("[{lang:?}]"));
                             ui.separator();
                             let btn_lbl = if *is_native_so {
                                 "⚙ Decompile .so + Export CMake"
@@ -3167,23 +3494,23 @@ impl eframe::App for DedexApp {
                             }
                         });
                         ui.separator();
-                        if !*is_native_so
+                        let is_disk_editable = !*is_native_so
                             && archive_path.starts_with("dedex_out")
-                            && Path::new(archive_path).is_file()
-                        {
-                            egui::ScrollArea::vertical().show(ui, |ui| {
-                                ui.add_sized(
-                                    ui.available_size(),
-                                    egui::TextEdit::multiline(code)
-                                        .font(egui::TextStyle::Monospace)
-                                        .code_editor(),
-                                );
-                            });
+                            && Path::new(archive_path).is_file();
+                        if !*is_native_so && (edit_mode || is_disk_editable) {
+                            render_highlighted_editor(ui, code, archive_path, dark_mode, word_wrap);
+                        } else if lang == SyntaxLanguage::Csv && csv_table_mode {
+                            render_csv_table(ui, code, dark_mode);
                         } else {
-                            egui::ScrollArea::vertical().show(ui, |ui| {
-                                let job = highlight_code(code, dark_mode);
-                                ui.label(job);
-                            });
+                            render_code_viewer(
+                                ui,
+                                code,
+                                archive_path,
+                                dark_mode,
+                                line_numbers,
+                                word_wrap,
+                                &find_query,
+                            );
                         }
                     }
                 }
