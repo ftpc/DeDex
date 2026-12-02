@@ -10,8 +10,10 @@ Fast, zero-config command-line tool with human-readable and `--json` outputs.
 ```bash
 # Zero-config full inspection, search & decompilation
 dedex info app.apk --json
-dedex decomp app.apk --class com.example.Auth --json
+dedex decomp app.apk --class com.example.Auth --out ./src --json
 dedex search app.apk "Cipher" --fuzzy --json
+dedex hybrid app.apk --json
+dedex arsc app.apk --json
 
 # Native & JNI cross-layer analysis (Two-Mode: auto/deep/fast + C99/CMake export)
 dedex native app.apk --lib libnative.so --fn Java_com_example_Auth_sign --mode auto
@@ -32,7 +34,7 @@ dedex mcp
 ---
 
 ## 2. MCP Server (`dedex mcp`)
-Runs over `stdio` or `SSE` for AI coding assistants and **RAA**. Every response includes `tier_used`, `verification_status`, `assumptions`, and `evidence_offsets`.
+Runs over `stdio` for AI coding assistants and **RAA**. All 8 tools advertise JSON `inputSchema` definitions, and decompilation responses include `tier_used`, `verification_status`, `assumptions`, and `evidence_offsets`.
 
 | MCP Tool Name | Description |
 | :--- | :--- |
@@ -57,8 +59,9 @@ Built-in agentic orchestrator (model-agnostic: works with local Ollama/llama.cpp
 
 ## 4. Standalone Desktop App (`dedex-ui`)
 Pure-Rust `egui` desktop application compiled into a single binary:
-* **4-Pane Synchronized View:** Package/Resource Tree ↔ Java/Kotlin AST ↔ Annotated Smali / Native C HIR ↔ JNI & Cross-Reference Inspector.
-* **Live Tier & Assumption Badges:** Visually highlights which methods are `Verified` (green), `Self-Healed` (gold), or `Fallback` (amber) with one-click `.dot` CFG graph view.
+* **4-Pane Synchronized View:** Package/Resource Tree & Class/DEX String Search ↔ Java/Kotlin AST ↔ Annotated Smali / Visual CFG / Native C HIR ↔ JNI Xrefs, Manifest/Hybrid/Signatures, Security & Reverify Inspector.
+* **Interactive RE Workflows:** Non-blocking background APK loading, clickable JNI Xrefs (jump to Java class), Interactive Micro-Emulator (`F6`) with seed input and unfolded strings, ProGuard/R8 retracing, and Plugin Marketplace (`JD-GUI`, `Apktool`, `JADX`, `ADB`, `Uber APK Signer`) with top-bar decompiler selector.
+* **Live Tier & Assumption Badges:** Visually highlights which methods are `Verified` (green), `Self-Healed` (gold), or `Fallback` (amber) with visual CFG rendering and `.dot` export.
 
 ---
 

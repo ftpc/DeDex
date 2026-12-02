@@ -34,7 +34,8 @@ use dedex_native::{
     NativeFunctionHir,
 };
 use dedex_verify::{
-    reverify_method_equivalence, verify_and_heal_method, DalvikMicroEmulator, MethodReverifyResult,
+    reverify_method_equivalence, verify_and_heal_method, DalvikMicroEmulator, EmuValue,
+    MethodReverifyResult,
 };
 use dialogs::{
     installed_decompilers, show_dialog, ActiveDialog, MarketplaceAction, MarketplaceTool,
@@ -174,6 +175,139 @@ impl FileTreeNode {
     }
 }
 
+struct LoadedPackagePayload {
+    kind: AndroidFileKind,
+    manifest: Option<ManifestSummary>,
+    signatures: Option<SignatureReport>,
+    hybrid: HybridReport,
+    findings: Vec<AuditFinding>,
+    jni_xrefs: Vec<JniXref>,
+    classes: Vec<String>,
+    archive_files: Vec<String>,
+    loaded_dex_buffers: Vec<Vec<u8>>,
+    loaded_so_buffers: Vec<(String, Vec<u8>)>,
+    loaded_archive_raw: Option<Vec<u8>>,
+    symbol_index: SymbolIndex,
+    project_tree: FileTreeNode,
+}
+
+fn collect_dir_files(dir: &Path, out: &mut Vec<String>, depth: u8) {
+    if depth > 6 || out.len() >= 5_000 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= 5_000 {
+            break;
+        }
+        let p = entry.path();
+        if p.is_dir() {
+            collect_dir_files(&p, out, depth + 1);
+        } else if p.is_file() {
+            out.push(p.to_string_lossy().replace('\\', "/"));
+        }
+    }
+}
+
+fn render_visual_cfg(ui: &mut egui::Ui, dot: &str, dark_mode: bool) {
+    let mut nodes: Vec<(usize, String)> = Vec::new();
+    let mut edges: Vec<(usize, usize)> = Vec::new();
+    for line in dot.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix('B') {
+            if let Some((id_s, rhs)) = rest.split_once(" [label=\"") {
+                if let Ok(id) = id_s.trim().parse::<usize>() {
+                    let lbl = rhs.trim_end_matches("\"];").to_string();
+                    nodes.push((id, lbl));
+                }
+            } else if let Some((src_s, dst_part)) = rest.split_once(" -> B") {
+                if let (Ok(src), Ok(dst)) = (
+                    src_s.trim().parse::<usize>(),
+                    dst_part.trim_end_matches(';').trim().parse::<usize>(),
+                ) {
+                    edges.push((src, dst));
+                }
+            }
+        }
+    }
+    if nodes.is_empty() {
+        return;
+    }
+    let cols = 2usize;
+    let rows = nodes.len().min(12).div_ceil(cols).max(1);
+    let box_w = ((ui.available_width() - 24.0) / cols as f32).clamp(110.0, 200.0);
+    let box_h = 34.0_f32;
+    let gap_x = 14.0_f32;
+    let gap_y = 22.0_f32;
+    let total_h = (rows as f32) * (box_h + gap_y) + 12.0;
+
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width().max(240.0), total_h),
+        egui::Sense::hover(),
+    );
+    let painter = ui.painter_at(rect);
+    let bg = if dark_mode {
+        egui::Color32::from_rgb(20, 24, 31)
+    } else {
+        egui::Color32::from_rgb(245, 247, 250)
+    };
+    let node_fill = if dark_mode {
+        egui::Color32::from_rgb(33, 41, 56)
+    } else {
+        egui::Color32::from_rgb(255, 255, 255)
+    };
+    let node_stroke = egui::Color32::from_rgb(56, 139, 253);
+    let edge_col = egui::Color32::from_rgb(130, 175, 235);
+    let txt_col = if dark_mode {
+        egui::Color32::from_rgb(230, 237, 243)
+    } else {
+        egui::Color32::from_rgb(24, 28, 36)
+    };
+
+    painter.rect_filled(rect, 6.0, bg);
+
+    let mut pos_map: HashMap<usize, egui::Rect> = HashMap::new();
+    for (idx, (id, _)) in nodes.iter().take(12).enumerate() {
+        let r = idx / cols;
+        let c = idx % cols;
+        let x = rect.min.x + 8.0 + (c as f32) * (box_w + gap_x);
+        let y = rect.min.y + 8.0 + (r as f32) * (box_h + gap_y);
+        pos_map.insert(
+            *id,
+            egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(box_w, box_h)),
+        );
+    }
+
+    for (src, dst) in &edges {
+        if let (Some(sr), Some(dr)) = (pos_map.get(src), pos_map.get(dst)) {
+            let p1 = egui::pos2(sr.center().x, sr.max.y);
+            let p2 = egui::pos2(dr.center().x, dr.min.y);
+            painter.line_segment([p1, p2], egui::Stroke::new(1.5_f32, edge_col));
+            painter.circle_filled(p2, 3.0, edge_col);
+        }
+    }
+
+    for (id, lbl) in nodes.iter().take(12) {
+        if let Some(nr) = pos_map.get(id) {
+            painter.rect_filled(*nr, 5.0, node_fill);
+            painter.rect_stroke(*nr, 5.0, egui::Stroke::new(1.0_f32, node_stroke));
+            let short_lbl = if lbl.len() > 26 { &lbl[..26] } else { lbl };
+            painter.text(
+                nr.center(),
+                egui::Align2::CENTER_CENTER,
+                short_lbl,
+                egui::FontId::monospace(10.5),
+                txt_col,
+            );
+        }
+    }
+    if nodes.len() > 12 {
+        ui.small(format!("Showing first 12 of {} CFG blocks.", nodes.len()));
+    }
+}
+
 /// Synchronized IDE workspace model.
 pub struct DedexApp {
     path_input: String,
@@ -194,6 +328,8 @@ pub struct DedexApp {
     open_tabs: Vec<OpenClassTab>,
     active_center_tab: usize,
     last_reverify: Option<MethodReverifyResult>,
+    emu_seed_input: String,
+    last_emu_output: Option<(String, String, usize, Vec<String>, bool)>,
     left_tab: LeftTab,
     right_tab: RightTab,
     loaded_dex_buffers: Vec<Vec<u8>>,
@@ -222,6 +358,9 @@ pub struct DedexApp {
     bg_pending: usize,
     prog_tx: mpsc::Sender<ProgressMsg>,
     prog_rx: mpsc::Receiver<ProgressMsg>,
+    pkg_tx: mpsc::Sender<Result<LoadedPackagePayload, String>>,
+    pkg_rx: mpsc::Receiver<Result<LoadedPackagePayload, String>>,
+    pkg_loading: bool,
     tool_downloads: HashMap<String, ToolDownloadState>,
 }
 
@@ -229,6 +368,7 @@ impl Default for DedexApp {
     fn default() -> Self {
         let (bg_tx, bg_rx) = mpsc::channel();
         let (prog_tx, prog_rx) = mpsc::channel();
+        let (pkg_tx, pkg_rx) = mpsc::channel();
         let corpus_count = FailureCorpus::load(Path::new(".dedex/failure_corpus.json"))
             .map(|c| c.entries.len())
             .unwrap_or(0);
@@ -252,6 +392,8 @@ impl Default for DedexApp {
             open_tabs: Vec::new(),
             active_center_tab: 0,
             last_reverify: None,
+            emu_seed_input: "0".to_string(),
+            last_emu_output: None,
             left_tab: LeftTab::ProjectExplorer,
             right_tab: RightTab::SmaliAndCfg,
             loaded_dex_buffers: Vec::new(),
@@ -280,6 +422,9 @@ impl Default for DedexApp {
             bg_pending: 0,
             prog_tx,
             prog_rx,
+            pkg_tx,
+            pkg_rx,
+            pkg_loading: false,
             tool_downloads: HashMap::new(),
         }
     }
@@ -323,145 +468,165 @@ impl DedexApp {
             self.import_project_from_input();
             return;
         }
-        let source = match ByteSource::from_file(Path::new(&p)) {
-            Ok(s) => s,
-            Err(e) => {
-                self.status_msg = format!("Error opening '{p}': {e}");
-                return;
-            }
-        };
-        let bytes = source.as_bytes();
-        let kind = detect_file_kind(bytes, Some(&p));
         let budget = self.current_budget();
-
         self.close_package();
+        self.pkg_loading = true;
+        self.status_msg = format!("Loading '{p}' in background...");
+        let tx = self.pkg_tx.clone();
+        std::thread::spawn(move || {
+            let source = match ByteSource::from_file(Path::new(&p)) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = tx.send(Err(format!("Error opening '{p}': {e}")));
+                    return;
+                }
+            };
+            let bytes = source.as_bytes();
+            let kind = detect_file_kind(bytes, Some(&p));
 
-        let mut lib_buffers: Vec<(String, Vec<u8>)> = Vec::new();
-        match kind {
-            AndroidFileKind::Apk
-            | AndroidFileKind::Aab
-            | AndroidFileKind::Xapk
-            | AndroidFileKind::Apks
-            | AndroidFileKind::Apex => {
-                if let Ok(zip) = LenientZip::parse(bytes) {
-                    self.loaded_archive_raw = Some(bytes.to_vec());
-                    self.archive_files = zip.entries().iter().map(|e| e.name.clone()).collect();
-                    self.signatures = inspect_signatures(bytes, &zip).ok();
-                    self.manifest = zip
-                        .find_entry("AndroidManifest.xml")
-                        .and_then(|e| zip.read_entry(e, &budget).ok())
-                        .and_then(|raw| decode_axml(&raw).ok())
-                        .or_else(|| {
-                            zip.find_entry("base/manifest/AndroidManifest.xml")
-                                .and_then(|e| zip.read_entry(e, &budget).ok())
-                                .and_then(|raw| decode_aab_manifest_proto(&raw).ok())
-                        });
-                    self.hybrid = inspect_hybrid_apk(&zip, &budget);
-                    for entry in zip.dex_entries() {
-                        if let Ok(raw) = zip.read_entry(entry, &budget) {
-                            self.loaded_dex_buffers.push(raw);
+            let mut loaded_archive_raw = None;
+            let mut archive_files = Vec::new();
+            let mut signatures = None;
+            let mut manifest = None;
+            let mut hybrid = HybridReport::default();
+            let mut loaded_dex_buffers = Vec::new();
+            let mut lib_buffers: Vec<(String, Vec<u8>)> = Vec::new();
+
+            match kind {
+                AndroidFileKind::Apk
+                | AndroidFileKind::Aab
+                | AndroidFileKind::Xapk
+                | AndroidFileKind::Apks
+                | AndroidFileKind::Apex => {
+                    if let Ok(zip) = LenientZip::parse(bytes) {
+                        loaded_archive_raw = Some(bytes.to_vec());
+                        archive_files = zip.entries().iter().map(|e| e.name.clone()).collect();
+                        signatures = inspect_signatures(bytes, &zip).ok();
+                        manifest = zip
+                            .find_entry("AndroidManifest.xml")
+                            .and_then(|e| zip.read_entry(e, &budget).ok())
+                            .and_then(|raw| decode_axml(&raw).ok())
+                            .or_else(|| {
+                                zip.find_entry("base/manifest/AndroidManifest.xml")
+                                    .and_then(|e| zip.read_entry(e, &budget).ok())
+                                    .and_then(|raw| decode_aab_manifest_proto(&raw).ok())
+                            });
+                        hybrid = inspect_hybrid_apk(&zip, &budget);
+                        for entry in zip.dex_entries() {
+                            if let Ok(raw) = zip.read_entry(entry, &budget) {
+                                loaded_dex_buffers.push(raw);
+                            }
+                        }
+                        for entry in zip.native_lib_entries() {
+                            if let Ok(raw) = zip.read_entry(entry, &budget) {
+                                lib_buffers.push((entry.name.clone(), raw));
+                            }
                         }
                     }
-                    for entry in zip.native_lib_entries() {
-                        if let Ok(raw) = zip.read_entry(entry, &budget) {
-                            lib_buffers.push((entry.name.clone(), raw));
+                }
+                AndroidFileKind::Dex | AndroidFileKind::Cdex => {
+                    archive_files.push(p.clone());
+                    loaded_dex_buffers.push(bytes.to_vec());
+                }
+                AndroidFileKind::Vdex | AndroidFileKind::Odex | AndroidFileKind::Oat => {
+                    archive_files.push(p.clone());
+                    if let Ok(slices) = extract_embedded_dex_slices(bytes) {
+                        for s in slices {
+                            loaded_dex_buffers.push(bytes[s.offset..s.offset + s.size].to_vec());
+                        }
+                    }
+                }
+                AndroidFileKind::ElfSo => {
+                    archive_files.push(p.clone());
+                    lib_buffers.push((p.clone(), bytes.to_vec()));
+                }
+                _ => {}
+            }
+
+            let mut symbol_index = SymbolIndex::new();
+            let mut classes = Vec::new();
+            let mut observed_strings = Vec::new();
+
+            for (d_idx, raw) in loaded_dex_buffers.iter().enumerate() {
+                if let Ok(dex) = DexFile::parse(raw) {
+                    let mut indexed_strings = 0usize;
+                    for s_idx in 0..dex.header().string_ids_size.min(20_000) {
+                        if let Ok(s) = dex.string(s_idx) {
+                            if s.contains("AES")
+                                || s.contains("DexClassLoader")
+                                || s.contains("InMemoryDexClassLoader")
+                                || s.contains("http://")
+                                || s.contains("TrustManager")
+                                || s.contains("X509TrustManager")
+                                || s.contains("ALLOW_ALL_HOSTNAME_VERIFIER")
+                                || s.contains("addJavascriptInterface")
+                            {
+                                observed_strings.push(s.clone());
+                            }
+                            if indexed_strings < 5_000 && s.len() >= 4 && !s.starts_with('L') {
+                                symbol_index.insert(IndexedItem {
+                                    kind: "string",
+                                    text: s,
+                                    source: format!("dex[{d_idx}]"),
+                                    offset: Some(s_idx as u64),
+                                });
+                                indexed_strings += 1;
+                            }
+                        }
+                    }
+                    for i in 0..dex.class_count() {
+                        if let Ok(c) = dex.class_outline(i) {
+                            symbol_index.insert(IndexedItem {
+                                kind: "class",
+                                text: c.descriptor.clone(),
+                                source: format!("dex[{d_idx}]"),
+                                offset: None,
+                            });
+                            classes.push(c.descriptor);
                         }
                     }
                 }
             }
-            AndroidFileKind::Dex | AndroidFileKind::Cdex => {
-                self.archive_files.push(p.clone());
-                self.loaded_dex_buffers.push(bytes.to_vec());
-            }
-            AndroidFileKind::Vdex | AndroidFileKind::Odex | AndroidFileKind::Oat => {
-                self.archive_files.push(p.clone());
-                if let Ok(slices) = extract_embedded_dex_slices(bytes) {
-                    for s in slices {
-                        self.loaded_dex_buffers
-                            .push(bytes[s.offset..s.offset + s.size].to_vec());
-                    }
-                }
-            }
-            AndroidFileKind::ElfSo => {
-                self.archive_files.push(p.clone());
-                lib_buffers.push((p.clone(), bytes.to_vec()));
-            }
-            _ => {}
-        }
 
-        for (d_idx, raw) in self.loaded_dex_buffers.iter().enumerate() {
-            if let Ok(dex) = DexFile::parse(raw) {
-                for i in 0..dex.class_count() {
-                    if let Ok(c) = dex.class_outline(i) {
-                        self.symbol_index.insert(IndexedItem {
-                            kind: "class",
-                            text: c.descriptor.clone(),
-                            source: format!("dex[{d_idx}]"),
-                            offset: None,
-                        });
-                        self.classes.push(c.descriptor);
-                    }
-                }
-            }
-        }
-
-        let parsed_dex: Vec<DexFile<'_>> = self
-            .loaded_dex_buffers
-            .iter()
-            .filter_map(|b| DexFile::parse(b).ok())
-            .collect();
-        let dex_refs: Vec<&DexFile<'_>> = parsed_dex.iter().collect();
-        let parsed_libs: Vec<(String, ElfFile<'_>)> = lib_buffers
-            .iter()
-            .filter_map(|(n, b)| ElfFile::parse(b).ok().map(|e| (n.clone(), e)))
-            .collect();
-        let lib_refs: Vec<(&str, &ElfFile<'_>)> =
-            parsed_libs.iter().map(|(n, e)| (n.as_str(), e)).collect();
-
-        self.jni_xrefs = resolve_jni_xrefs(&dex_refs, &lib_refs);
-        self.findings = run_security_playbook(self.manifest.as_ref(), &[]);
-        for (lib_name, elf) in &parsed_libs {
-            if let Some(ro) = elf.section_bytes(".rodata") {
-                self.findings.extend(scan_rodata_advisories(lib_name, ro));
-            }
-        }
-        drop(lib_refs);
-        drop(parsed_libs);
-        self.loaded_so_buffers = lib_buffers;
-        self.project_tree = FileTreeNode::from_paths(&self.archive_files);
-        self.tree_epoch = self.tree_epoch.wrapping_add(1);
-        self.tree_default_open = false;
-
-        self.status_msg = format!(
-            "Loaded {:?}: {} classes, {} files, {} JNI xrefs, {} security findings",
-            kind,
-            self.classes.len(),
-            self.archive_files.len(),
-            self.jni_xrefs.len(),
-            self.findings.len()
-        );
-        self.show_left_panel = true;
-        self.left_minimized = false;
-        if !self.classes.is_empty() {
-            self.left_tab = LeftTab::Classes;
-            let entry = self
-                .classes
+            let parsed_dex: Vec<DexFile<'_>> = loaded_dex_buffers
                 .iter()
-                .find(|c| c.contains("MainActivity"))
-                .or_else(|| {
-                    self.classes.iter().find(|c| {
-                        !c.ends_with("/R;") && !c.contains("/R$") && !c.contains("BuildConfig")
-                    })
-                })
-                .or_else(|| self.classes.first())
-                .cloned();
-            if let Some(desc) = entry {
-                self.select_class(&desc);
+                .filter_map(|b| DexFile::parse(b).ok())
+                .collect();
+            let dex_refs: Vec<&DexFile<'_>> = parsed_dex.iter().collect();
+            let parsed_libs: Vec<(String, ElfFile<'_>)> = lib_buffers
+                .iter()
+                .filter_map(|(n, b)| ElfFile::parse(b).ok().map(|e| (n.clone(), e)))
+                .collect();
+            let lib_refs: Vec<(&str, &ElfFile<'_>)> =
+                parsed_libs.iter().map(|(n, e)| (n.as_str(), e)).collect();
+
+            let jni_xrefs = resolve_jni_xrefs(&dex_refs, &lib_refs);
+            let mut findings = run_security_playbook(manifest.as_ref(), &observed_strings);
+            for (lib_name, elf) in &parsed_libs {
+                if let Some(ro) = elf.section_bytes(".rodata") {
+                    findings.extend(scan_rodata_advisories(lib_name, ro));
+                }
             }
-        } else if let Some((so_name, _)) = self.loaded_so_buffers.first().cloned() {
-            self.left_tab = LeftTab::ProjectExplorer;
-            self.open_archive_file(&so_name);
-        }
+            drop(lib_refs);
+            drop(parsed_libs);
+            let project_tree = FileTreeNode::from_paths(&archive_files);
+
+            let _ = tx.send(Ok(LoadedPackagePayload {
+                kind,
+                manifest,
+                signatures,
+                hybrid,
+                findings,
+                jni_xrefs,
+                classes,
+                archive_files,
+                loaded_dex_buffers,
+                loaded_so_buffers: lib_buffers,
+                loaded_archive_raw,
+                symbol_index,
+                project_tree,
+            }));
+        });
     }
 
     fn active_tab(&self) -> Option<&OpenClassTab> {
@@ -485,12 +650,31 @@ impl DedexApp {
                                 .into_iter()
                                 .map(|m| verify_and_heal_method(m, None))
                                 .collect();
-                            let recomp = emit_recompilable_java_unit(&dex, &outline, &cls);
-                            let short_name = cls
-                                .java_name
+                            let mut recomp = emit_recompilable_java_unit(&dex, &outline, &cls);
+                            if let Some(map) = &self.proguard_map {
+                                let retraced = map.retrace_class(&cls.java_name);
+                                if retraced != cls.java_name {
+                                    let short_orig =
+                                        retraced.rsplit('.').next().unwrap_or(retraced);
+                                    let short_obf =
+                                        cls.java_name.rsplit('.').next().unwrap_or(&cls.java_name);
+                                    recomp = format!(
+                                        "// ProGuard retraced: {} -> {}\n{}",
+                                        cls.java_name,
+                                        retraced,
+                                        recomp.replace(short_obf, short_orig)
+                                    );
+                                }
+                            }
+                            let display_java = self
+                                .proguard_map
+                                .as_ref()
+                                .map(|m| m.retrace_class(&cls.java_name).to_string())
+                                .unwrap_or_else(|| cls.java_name.clone());
+                            let short_name = display_java
                                 .rsplit('.')
                                 .next()
-                                .unwrap_or(&cls.java_name)
+                                .unwrap_or(&display_java)
                                 .to_string();
                             return Some(OpenClassTab {
                                 descriptor: desc.to_string(),
@@ -600,7 +784,10 @@ impl DedexApp {
             return;
         }
 
-        let content = if file_path.ends_with("AndroidManifest.xml") {
+        let content = if file_path.starts_with("dedex_out") && Path::new(file_path).is_file() {
+            std::fs::read_to_string(file_path)
+                .unwrap_or_else(|e| format!("// Failed to read '{file_path}': {e}\n"))
+        } else if file_path.ends_with("AndroidManifest.xml") {
             if let Some(mf) = &self.manifest {
                 mf.xml_text.clone()
             } else {
@@ -944,12 +1131,28 @@ impl DedexApp {
                                         budget.max_instructions,
                                     );
                                     let emu = DalvikMicroEmulator::default();
-                                    match emu.execute(&insns, &[]) {
+                                    let seed =
+                                        self.emu_seed_input.trim().parse::<i64>().unwrap_or(0);
+                                    let mname = dex
+                                        .method_ref(m.method_idx)
+                                        .map(|r| r.name)
+                                        .unwrap_or_else(|_| "method".to_string());
+                                    match emu.execute(&insns, &[(0, EmuValue::Int(seed))]) {
                                         Ok(out) => {
+                                            let ret_str = format!("{:?}", out.return_value);
                                             self.status_msg = format!(
-                                                "Micro-Emulated: return={:?}, steps={}",
-                                                out.return_value, out.steps_executed
+                                                "Micro-Emulated '{mname}' (seed={seed}): return={ret_str}, steps={}, strings={}",
+                                                out.steps_executed,
+                                                out.unfolded_strings.len()
                                             );
+                                            self.last_emu_output = Some((
+                                                mname,
+                                                ret_str,
+                                                out.steps_executed,
+                                                out.unfolded_strings,
+                                                out.hit_unsupported,
+                                            ));
+                                            self.show_right_panel = true;
                                         }
                                         Err(e) => {
                                             self.status_msg =
@@ -964,6 +1167,111 @@ impl DedexApp {
                 }
             }
         }
+    }
+
+    fn run_uber_apk_signer(&mut self) {
+        let apk = self.path_input.trim().trim_matches('"').to_string();
+        if apk.is_empty() || !apk.to_ascii_lowercase().ends_with(".apk") {
+            self.status_msg = "Open or enter a valid .apk path to sign.".to_string();
+            return;
+        }
+        let ps = format!(
+            "$jar = Get-ChildItem 'dedex_tools\\uber-apk-signer' -Recurse -Filter '*.jar' -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName; \
+             if (-not $jar) {{ throw 'Uber APK Signer not installed. Download it from Plugins -> Marketplace.' }}; \
+             New-Item -ItemType Directory -Force -Path 'dedex_out\\signed' | Out-Null; \
+             & java -jar $jar -a '{apk}' -o 'dedex_out\\signed'"
+        );
+        self.spawn_bg_command(
+            "Sign APK (Uber APK Signer)",
+            "powershell",
+            vec!["-NoProfile".into(), "-Command".into(), ps],
+            120,
+        );
+    }
+
+    fn load_decoded_apktool_folder(&mut self) {
+        let p = self.path_input.trim().trim_matches('"').to_string();
+        let stem = Path::new(&p)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("app");
+        let safe_stem: String = stem
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        let dir = format!("dedex_out/{safe_stem}_apktool");
+        if !Path::new(&dir).is_dir() {
+            self.status_msg = format!(
+                "Decoded folder '{dir}' not found. Select Apktool and click Decompile All first."
+            );
+            return;
+        }
+        let mut files = Vec::new();
+        collect_dir_files(Path::new(&dir), &mut files, 0);
+        self.archive_files = files;
+        self.project_tree = FileTreeNode::from_paths(&self.archive_files);
+        self.tree_epoch = self.tree_epoch.wrapping_add(1);
+        self.left_tab = LeftTab::ProjectExplorer;
+        self.show_left_panel = true;
+        self.status_msg = format!(
+            "Loaded {} editable files from '{dir}' into Project Explorer.",
+            self.archive_files.len()
+        );
+    }
+
+    fn rebuild_and_sign_apktool(&mut self) {
+        let p = self.path_input.trim().trim_matches('"').to_string();
+        let stem = Path::new(&p)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("app");
+        let safe_stem: String = stem
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        let apktool_dir = format!("dedex_out\\{safe_stem}_apktool");
+        if !Path::new(&apktool_dir).exists() {
+            self.status_msg = format!(
+                "Decoded folder '{apktool_dir}' not found. Select Apktool and run Decompile All first."
+            );
+            return;
+        }
+        let ps = format!(
+            "$apktool = Get-ChildItem 'dedex_tools\\apktool' -Recurse -Filter '*.jar' -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName; \
+             if (-not $apktool) {{ throw 'Apktool not installed. Download it from Plugins -> Marketplace.' }}; \
+             New-Item -ItemType Directory -Force -Path 'dedex_out\\rebuilt','dedex_out\\signed' | Out-Null; \
+             $unsigned = 'dedex_out\\rebuilt\\{safe_stem}-unsigned.apk'; \
+             & java -jar $apktool b '{apktool_dir}' -o $unsigned; \
+             if ($LASTEXITCODE -ne 0) {{ throw ('Apktool rebuild failed with exit code ' + $LASTEXITCODE) }}; \
+             $signer = Get-ChildItem 'dedex_tools\\uber-apk-signer' -Recurse -Filter '*.jar' -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName; \
+             if ($signer) {{ & java -jar $signer -a $unsigned -o 'dedex_out\\signed' }} else {{ Write-Output ('Rebuilt unsigned APK (install Uber APK Signer to auto-sign): ' + $unsigned) }}"
+        );
+        self.spawn_bg_command(
+            "Rebuild & Sign APK (Apktool + Uber Signer)",
+            "powershell",
+            vec!["-NoProfile".into(), "-Command".into(), ps],
+            180,
+        );
+    }
+
+    fn install_signed_apk(&mut self) {
+        let adb = if self.adb_path.trim().is_empty() {
+            "adb".to_string()
+        } else {
+            self.adb_path.trim().to_string()
+        };
+        let ps = format!(
+            "$apk = Get-ChildItem 'dedex_out\\signed' -Filter '*.apk' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1 -ExpandProperty FullName; \
+             if (-not $apk) {{ throw 'No signed APK found in dedex_out\\signed\\.' }}; \
+             Write-Output ('Installing ' + $apk); \
+             & '{adb}' install -r $apk"
+        );
+        self.spawn_bg_command(
+            "Install Signed APK (ADB)",
+            "powershell",
+            vec!["-NoProfile".into(), "-Command".into(), ps],
+            120,
+        );
     }
 
     fn spawn_bg_command(
@@ -1196,8 +1504,20 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
                 }
             }
             EditorTabContent::NativeOrFile {
-                code, is_native_so, ..
+                archive_path,
+                code,
+                is_native_so,
             } => {
+                if !*is_native_so
+                    && archive_path.starts_with("dedex_out")
+                    && Path::new(archive_path).is_file()
+                {
+                    match std::fs::write(archive_path, code) {
+                        Ok(()) => self.status_msg = format!("Saved edits to {archive_path}"),
+                        Err(e) => self.status_msg = format!("Save error ({archive_path}): {e}"),
+                    }
+                    return;
+                }
                 let ext = if *is_native_so { "c" } else { "txt" };
                 let stem = sanitize_c_identifier(&tab.short_name);
                 let out_file = out_dir.join(format!("{stem}.{ext}"));
@@ -1235,24 +1555,36 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
         };
         match import_dedex_project(Path::new(&target)) {
             Ok(proj) => {
+                let has_source =
+                    !proj.source_package.is_empty() && Path::new(&proj.source_package).exists();
                 self.path_input = proj.source_package;
-                self.manifest = proj.manifest;
-                self.signatures = proj.signatures;
-                self.hybrid = proj.hybrid;
-                self.classes = proj.classes;
-                self.jni_xrefs = proj.jni_xrefs;
-                self.findings = proj.security_findings;
-                self.symbol_index = SymbolIndex::new();
-                for cls in &self.classes {
-                    self.symbol_index.insert(IndexedItem {
-                        kind: "class",
-                        text: cls.clone(),
-                        source: "imported_project".to_string(),
-                        offset: None,
-                    });
+                if has_source {
+                    self.open_target();
+                    self.status_msg = format!(
+                        "Imported DeDex project and re-opened package ({} classes)",
+                        self.classes.len()
+                    );
+                } else {
+                    self.manifest = proj.manifest;
+                    self.signatures = proj.signatures;
+                    self.hybrid = proj.hybrid;
+                    self.classes = proj.classes;
+                    self.jni_xrefs = proj.jni_xrefs;
+                    self.findings = proj.security_findings;
+                    self.symbol_index = SymbolIndex::new();
+                    for cls in &self.classes {
+                        self.symbol_index.insert(IndexedItem {
+                            kind: "class",
+                            text: cls.clone(),
+                            source: "imported_project".to_string(),
+                            offset: None,
+                        });
+                    }
+                    self.status_msg = format!(
+                        "Imported DeDex project ({} classes; source APK not found on disk)",
+                        self.classes.len()
+                    );
                 }
-                self.status_msg =
-                    format!("Imported DeDex project ({} classes)", self.classes.len());
             }
             Err(e) => self.status_msg = format!("Import project error ({target}): {e}"),
         }
@@ -1528,10 +1860,26 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
                         }
                     } else {
                         for hit in self.symbol_index.fuzzy_search(&self.search_query, 200) {
-                            let selected =
-                                self.selected_class.as_deref() == Some(hit.text.as_str());
-                            if ui.selectable_label(selected, &hit.text).clicked() {
-                                clicked = Some(hit.text.clone());
+                            if hit.kind == "class" {
+                                let selected =
+                                    self.selected_class.as_deref() == Some(hit.text.as_str());
+                                if ui.selectable_label(selected, &hit.text).clicked() {
+                                    clicked = Some(hit.text.clone());
+                                }
+                            } else {
+                                let preview = if hit.text.len() > 72 {
+                                    format!("[str] \"{}...\"", &hit.text[..72])
+                                } else {
+                                    format!("[str] \"{}\"", hit.text)
+                                };
+                                if ui
+                                    .small_button(&preview)
+                                    .on_hover_text("Click to copy string")
+                                    .clicked()
+                                {
+                                    ui.ctx().copy_text(hit.text.clone());
+                                    self.status_msg = format!("Copied string from {}", hit.source);
+                                }
                             }
                         }
                     }
@@ -1587,8 +1935,32 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
             ui.selectable_value(&mut self.right_tab, RightTab::Reverification, "Reverify");
         });
         ui.separator();
+        let mut run_emu = false;
         egui::ScrollArea::vertical().show(ui, |ui| match self.right_tab {
             RightTab::SmaliAndCfg => {
+                ui.horizontal(|ui| {
+                    ui.label("Seed v0:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.emu_seed_input)
+                            .desired_width(64.0),
+                    );
+                    if ui.button("⚡ Emulate (F6)").clicked() {
+                        run_emu = true;
+                    }
+                });
+                if let Some((mname, ret_str, steps, strings, hit_unsup)) = &self.last_emu_output {
+                    ui.small(format!(
+                        "Last run '{mname}': return={ret_str} | steps={steps}{}",
+                        if *hit_unsup { " (partial)" } else { "" }
+                    ));
+                    if !strings.is_empty() {
+                        ui.strong("Unfolded Strings:");
+                        for s in strings {
+                            ui.monospace(format!("  \"{s}\""));
+                        }
+                    }
+                    ui.separator();
+                }
                 if let Some(tab) = self.active_tab() {
                     if let Some((decompiled, _, selected_method_idx)) = tab.dalvik_parts() {
                         if let Some(m) = decompiled.methods.get(selected_method_idx) {
@@ -1596,8 +1968,11 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
                             ui.label(job);
                             if let Some(dot) = &m.data.dot_cfg {
                                 ui.separator();
-                                ui.label("CFG (.dot):");
-                                ui.monospace(dot);
+                                ui.strong("Visual Control-Flow Graph:");
+                                render_visual_cfg(ui, dot, self.dark_mode);
+                                ui.collapsing("CFG (.dot source)", |ui| {
+                                    ui.monospace(dot);
+                                });
                             }
                         }
                     } else if let EditorTabContent::NativeOrFile { archive_path, .. } =
@@ -1713,6 +2088,9 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
                 }
             }
         });
+        if run_emu {
+            self.micro_emulate_selected_method();
+        }
     }
 }
 
@@ -1722,6 +2100,65 @@ impl eframe::App for DedexApp {
             self.bg_pending = self.bg_pending.saturating_sub(1);
             self.console.log_to_console(&title, &out);
             self.status_msg = format!("Finished: {title}");
+        }
+        while let Ok(res) = self.pkg_rx.try_recv() {
+            self.pkg_loading = false;
+            match res {
+                Ok(payload) => {
+                    self.manifest = payload.manifest;
+                    self.signatures = payload.signatures;
+                    self.hybrid = payload.hybrid;
+                    self.findings = payload.findings;
+                    self.jni_xrefs = payload.jni_xrefs;
+                    self.classes = payload.classes;
+                    self.archive_files = payload.archive_files;
+                    self.loaded_dex_buffers = payload.loaded_dex_buffers;
+                    self.loaded_so_buffers = payload.loaded_so_buffers;
+                    self.loaded_archive_raw = payload.loaded_archive_raw;
+                    self.symbol_index = payload.symbol_index;
+                    self.project_tree = payload.project_tree;
+                    self.tree_epoch = self.tree_epoch.wrapping_add(1);
+                    self.tree_default_open = false;
+                    self.status_msg = format!(
+                        "Loaded {:?}: {} classes, {} files, {} JNI xrefs, {} security findings",
+                        payload.kind,
+                        self.classes.len(),
+                        self.archive_files.len(),
+                        self.jni_xrefs.len(),
+                        self.findings.len()
+                    );
+                    self.show_left_panel = true;
+                    self.left_minimized = false;
+                    if !self.classes.is_empty() {
+                        self.left_tab = LeftTab::Classes;
+                        let entry = self
+                            .classes
+                            .iter()
+                            .find(|c| c.contains("MainActivity"))
+                            .or_else(|| {
+                                self.classes.iter().find(|c| {
+                                    !c.ends_with("/R;")
+                                        && !c.contains("/R$")
+                                        && !c.contains("BuildConfig")
+                                })
+                            })
+                            .or_else(|| self.classes.first())
+                            .cloned();
+                        if let Some(desc) = entry {
+                            self.select_class(&desc);
+                        }
+                    } else if let Some((so_name, _)) = self.loaded_so_buffers.first().cloned() {
+                        self.left_tab = LeftTab::ProjectExplorer;
+                        self.open_archive_file(&so_name);
+                    }
+                }
+                Err(e) => {
+                    self.status_msg = e;
+                }
+            }
+        }
+        if self.pkg_loading {
+            ctx.request_repaint();
         }
         while let Ok(msg) = self.prog_rx.try_recv() {
             match msg {
@@ -2021,6 +2458,22 @@ impl eframe::App for DedexApp {
                     ui.separator();
                     if ui.button("🔨 Compile Exported Gradle Project").clicked() {
                         self.run_gradle_build();
+                        ui.close_menu();
+                    }
+                    if ui.button("🔏 Sign APK (Uber APK Signer)").clicked() {
+                        self.run_uber_apk_signer();
+                        ui.close_menu();
+                    }
+                    if ui.button("📂 Load Decoded Apktool Folder").clicked() {
+                        self.load_decoded_apktool_folder();
+                        ui.close_menu();
+                    }
+                    if ui.button("📦 Rebuild & Sign APK (Apktool)").clicked() {
+                        self.rebuild_and_sign_apktool();
+                        ui.close_menu();
+                    }
+                    if ui.button("📲 Install Latest Signed APK (ADB)").clicked() {
+                        self.install_signed_apk();
                         ui.close_menu();
                     }
                     if ui.button("⚙ Configure ADB Path...").clicked() {
@@ -2520,10 +2973,24 @@ impl eframe::App for DedexApp {
                             }
                         });
                         ui.separator();
-                        egui::ScrollArea::vertical().show(ui, |ui| {
-                            let job = highlight_code(code, dark_mode);
-                            ui.label(job);
-                        });
+                        if !*is_native_so
+                            && archive_path.starts_with("dedex_out")
+                            && Path::new(archive_path).is_file()
+                        {
+                            egui::ScrollArea::vertical().show(ui, |ui| {
+                                ui.add_sized(
+                                    ui.available_size(),
+                                    egui::TextEdit::multiline(code)
+                                        .font(egui::TextStyle::Monospace)
+                                        .code_editor(),
+                                );
+                            });
+                        } else {
+                            egui::ScrollArea::vertical().show(ui, |ui| {
+                                let job = highlight_code(code, dark_mode);
+                                ui.label(job);
+                            });
+                        }
                     }
                 }
             } else {

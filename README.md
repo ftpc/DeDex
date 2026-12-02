@@ -3,10 +3,10 @@
 <p align="center">
   <img src="https://img.shields.io/badge/RELEASE-V0.1.0-brightgreen?style=for-the-badge" alt="Release v0.1.0" />
   <img src="https://img.shields.io/badge/CRATES-14%20IMPLEMENTED-blue?style=for-the-badge" alt="14 Crates" />
-  <img src="https://img.shields.io/badge/CLI%20COMMANDS-10%20COMMANDS-orange?style=for-the-badge" alt="10 CLI Commands" />
+  <img src="https://img.shields.io/badge/CLI%20COMMANDS-12%20COMMANDS-orange?style=for-the-badge" alt="12 CLI Commands" />
   <img src="https://img.shields.io/badge/MCP%20TOOLS-8%20TOOLS-purple?style=for-the-badge" alt="8 MCP Tools" />
   <br />
-  <img src="https://img.shields.io/badge/TESTS-21%20PASSING%20100%25-brightgreen?style=for-the-badge" alt="21 Tests Passing" />
+  <img src="https://img.shields.io/badge/TESTS-27%20PASSING%20100%25-brightgreen?style=for-the-badge" alt="27 Tests Passing" />
   <img src="https://img.shields.io/badge/CLIPPY-0%20WARNINGS-brightgreen?style=for-the-badge" alt="0 Warnings" />
   <img src="https://img.shields.io/badge/LICENSE-APACHE--2.0%20%2F%20MIT-blueviolet?style=for-the-badge" alt="License Apache-2.0 / MIT" />
 </p>
@@ -61,7 +61,7 @@
   - Built-in OWASP MASVS / MITRE Mobile / native `.rodata` CVE & secret scanner (`dedex agent`).
   - Embedded inverted trigram + fuzzy `SymbolIndex` (`dedex search`) for sub-millisecond class/method lookup.
 - **Desktop IDE (`dedex-ui`):**
-  - Multi-tab Java/Kotlin editor with **VS Code Dark+ / Light+ syntax highlighting**, **Project Explorer**, **Inspector** (`Smali/CFG`, `JNI Xrefs`, `Manifest`, `Security`, `Reverify`), **Android ADB & Gradle Build** menu, **Native Windows File Explorer** picker, **Drag & Drop**, **DeDex/Gradle Project Import & Export**, and a resizable/maximizable **Multi-Tab Terminal** (`DeDex CLI`, `CMD`, `PowerShell`, `ADB`).
+  - Non-blocking background APK/DEX/ELF loading, multi-tab Java/Kotlin editor with **VS Code Dark+ / Light+ syntax highlighting**, **Project Explorer**, **Class & DEX String Search**, **Visual CFG Graph + Smali**, **Clickable JNI Xrefs**, **Interactive Micro-Emulator (`F6`)**, **Inspector** (`Smali/CFG`, `JNI Xrefs`, `Manifest & Hybrid`, `Security`, `Reverify`), **Plugin Marketplace** (`JD-GUI`, `Apktool`, `JADX`, `ADB`, `Uber APK Signer`) with top-bar decompiler selector, **Android ADB & Gradle Build** menu, **Native Windows File Explorer** picker, **Drag & Drop**, **DeDex/Gradle Project Import & Export**, and a **Multi-Tab Terminal** (`DeDex CLI`, `CMD`, `PowerShell`, `ADB`).
 
 ---
 
@@ -69,12 +69,12 @@
 
 | Surface | Commands / Tools |
 | :--- | :--- |
-| **CLI (`dedex.exe`)** | `info`, `decomp`, `search`, `native`, `jni-xrefs`, `verify`, `reverify`, `learn`, `agent`, `mcp` |
+| **CLI (`dedex.exe`)** | `info`, `decomp`, `search`, `native`, `jni-xrefs`, `hybrid`, `arsc`, `verify`, `reverify`, `learn`, `agent`, `mcp` |
 | **MCP (`dedex mcp`)** | `dedex_inspect_package`, `dedex_search_classes`, `dedex_decompile_class`, `dedex_decompile_method`, `dedex_jni_xrefs`, `dedex_decompile_native`, `dedex_emulate_decrypt`, `dedex_verify_method` |
 
 ## Desktop IDE
 
-Launch `dedex-ui.exe` for the 4-pane synchronized IDE featuring multi-tab decompiled code with VS Code Dark+/Light+ syntax highlighting, Project Explorer, Inspector (`Smali/CFG`, `JNI Xrefs`, `Manifest`, `Security`, `Reverify`), Android ADB & Gradle Build menu, native Windows File Explorer picker, Drag & Drop, DeDex/Gradle Project Import & Export, and a resizable/maximizable multi-tab Terminal (`DeDex CLI`, `CMD`, `PowerShell`, `ADB`).
+Launch `dedex-ui.exe` for the 4-pane synchronized IDE featuring non-blocking package loading, multi-tab decompiled code with VS Code Dark+/Light+ syntax highlighting, Project Explorer, Class & DEX String fuzzy search, Visual CFG rendering, Interactive Micro-Emulator (`F6`), Clickable JNI Xrefs, Plugin Marketplace (`JD-GUI`, `Apktool`, `JADX`, `ADB`, `Uber APK Signer`), Android ADB & Gradle Build menu, native Windows File Explorer picker, Drag & Drop, DeDex/Gradle Project Import & Export, and a multi-tab Terminal (`DeDex CLI`, `CMD`, `PowerShell`, `ADB`).
 
 ## Quickstart
 
@@ -99,8 +99,13 @@ cargo test --workspace
 # Inspect APK / AAB / DEX / VDEX / OAT metadata, manifest & signatures
 .\target\release\dedex.exe info app.apk --json
 
-# Decompile classes with the 5-Tier Cascade
+# Decompile classes with the 5-Tier Cascade (or export .java files with --out)
 .\target\release\dedex.exe decomp app.apk --class MainActivity
+.\target\release\dedex.exe decomp app.apk --out .\dedex_src
+
+# Inspect hybrid runtimes (Flutter/Hermes/IL2CPP/Xamarin) & resources.arsc
+.\target\release\dedex.exe hybrid app.apk --json
+.\target\release\dedex.exe arsc app.apk --json
 
 # Search classes & methods (exact trigram or --fuzzy)
 .\target\release\dedex.exe search app.apk "Cipher" --fuzzy

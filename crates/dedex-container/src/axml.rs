@@ -64,6 +64,7 @@ pub fn decode_axml(data: &[u8]) -> Result<ManifestSummary> {
 
     let mut summary = ManifestSummary::default();
     let mut pool = StringPool::default();
+    let mut res_map: Vec<u32> = Vec::new();
     let mut xml = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
     let mut indent: usize = 0;
     let mut cursor = header_size;
@@ -82,7 +83,13 @@ pub fn decode_axml(data: &[u8]) -> Result<ManifestSummary> {
                 pool = parsed;
             }
             RES_XML_RESOURCE_MAP_TYPE => {
-                // Resource ID table; optional for manifest summary extraction.
+                let mut off = cursor + chunk_hdr_size.max(8);
+                while off + 4 <= cursor + chunk_size {
+                    if let Ok(id) = read_u32_le(data, off) {
+                        res_map.push(id);
+                    }
+                    off += 4;
+                }
             }
             RES_XML_START_ELEMENT_TYPE => {
                 if cursor + 36 <= total_size {
@@ -112,13 +119,21 @@ pub fn decode_axml(data: &[u8]) -> Result<ManifestSummary> {
                         let val_type = data[a_off + 15];
                         let val_data = read_u32_le(data, a_off + 16)?;
 
-                        let attr_name = pool.get(name_idx).unwrap_or("attr");
+                        let attr_name = pool
+                            .get(name_idx)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| {
+                                res_map
+                                    .get(name_idx as usize)
+                                    .and_then(|id| android_attr_name(*id))
+                                    .unwrap_or("attr")
+                            });
                         let attr_val = format_typed_value(&pool, raw_val_idx, val_type, val_data);
 
                         xml.push(' ');
                         xml.push_str(attr_name);
                         xml.push_str("=\"");
-                        xml.push_str(&attr_val);
+                        xml.push_str(&xml_escape(&attr_val));
                         xml.push('"');
 
                         match (elem_name, attr_name) {
@@ -190,6 +205,36 @@ pub fn decode_axml(data: &[u8]) -> Result<ManifestSummary> {
     Ok(summary)
 }
 
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn android_attr_name(id: u32) -> Option<&'static str> {
+    match id {
+        0x0101_0003 => Some("name"),
+        0x0101_000f => Some("debuggable"),
+        0x0101_0010 => Some("exported"),
+        0x0101_020c => Some("minSdkVersion"),
+        0x0101_021b => Some("versionCode"),
+        0x0101_021c => Some("versionName"),
+        0x0101_0270 => Some("targetSdkVersion"),
+        0x0101_0280 => Some("allowBackup"),
+        0x0101_04ec => Some("usesCleartextTraffic"),
+        _ => None,
+    }
+}
+
 fn format_typed_value(pool: &StringPool, raw_idx: u32, val_type: u8, val_data: u32) -> String {
     if raw_idx != u32::MAX {
         if let Some(s) = pool.get(raw_idx) {
@@ -202,6 +247,7 @@ fn format_typed_value(pool: &StringPool, raw_idx: u32, val_type: u8, val_data: u
             .map(str::to_string)
             .unwrap_or_else(|| format!("@str/{val_data}")),
         0x01 => format!("@{val_data:#010x}"),
+        0x04 => f32::from_bits(val_data).to_string(),
         0x10 => (val_data as i32).to_string(),
         0x11 => format!("{val_data:#x}"),
         0x12 => {
@@ -211,6 +257,7 @@ fn format_typed_value(pool: &StringPool, raw_idx: u32, val_type: u8, val_data: u
                 "false".to_string()
             }
         }
+        0x1c..=0x1f => format!("#{val_data:08x}"),
         _ => format!("{val_data:#x}"),
     }
 }

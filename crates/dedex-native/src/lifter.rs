@@ -347,13 +347,16 @@ fn lift_symbol_internal(
                             i += 2;
                         }
                         _ => {
-                            c_body.push_str(&format!("    /* {pc:#x}: x86 byte {b:#04x} */\n"));
+                            let step = x86_fallback_len(&code_slice[i..]).min(code_slice.len() - i);
+                            c_body.push_str(&format!(
+                                "    /* {pc:#x}: x86 op {b:#04x} (len {step}) */\n"
+                            ));
                             nir_ops.push(NirOp::RawInsn {
                                 addr: pc,
                                 bytes: b as u32,
                                 text: format!("x86 {b:#04x}"),
                             });
-                            i += 1;
+                            i += step.max(1);
                         }
                     }
                 }
@@ -417,6 +420,75 @@ fn lift_symbol_internal(
     }
 }
 
+fn x86_fallback_len(slice: &[u8]) -> usize {
+    if slice.is_empty() {
+        return 1;
+    }
+    let mut idx = 0usize;
+    // Optional REX prefix (0x40..=0x4f)
+    if (0x40..=0x4f).contains(&slice[idx]) {
+        idx += 1;
+        if idx >= slice.len() {
+            return 1;
+        }
+    }
+    let op = slice[idx];
+    idx += 1;
+    match op {
+        0x50..=0x5f | 0x90 | 0xc3 | 0xcc => idx,
+        0x70..=0x7f | 0xeb | 0xcd => idx + 1,
+        0xe8 | 0xe9 => idx + 4,
+        0x89 | 0x8b | 0x85 | 0x31 | 0x33 | 0x39 | 0x8d => {
+            // ModRM (+ optional SIB + disp8/disp32)
+            if idx >= slice.len() {
+                return idx;
+            }
+            let modrm = slice[idx];
+            idx += 1;
+            let md = modrm >> 6;
+            let rm = modrm & 7;
+            if md != 3 && rm == 4 {
+                idx += 1; // SIB
+            }
+            match md {
+                0 if rm == 5 => idx + 4,
+                1 => idx + 1,
+                2 => idx + 4,
+                _ => idx,
+            }
+        }
+        0x83 => {
+            if idx >= slice.len() {
+                return idx;
+            }
+            let modrm = slice[idx];
+            idx += 1;
+            let md = modrm >> 6;
+            let rm = modrm & 7;
+            if md != 3 && rm == 4 {
+                idx += 1;
+            }
+            let disp = match md {
+                0 if rm == 5 => 4,
+                1 => 1,
+                2 => 4,
+                _ => 0,
+            };
+            idx + disp + 1
+        }
+        0x0f if idx < slice.len() => {
+            let op2 = slice[idx];
+            idx += 1;
+            if (0x80..=0x8f).contains(&op2) {
+                idx + 4
+            } else {
+                idx + 1
+            }
+        }
+        _ => 1,
+    }
+}
+
 fn lift_aarch64_word(pc: u64, word: u32) -> NirOp {
     // RET (0xd65f03c0)
     if word == 0xd65f_03c0 {
@@ -465,6 +537,42 @@ fn lift_aarch64_word_deep(pc: u64, word: u32) -> NirOp {
     let rn = (word >> 5) & 0x1f;
     let rm = (word >> 16) & 0x1f;
 
+    // ADRP Xd, #imm (0x90000000 mask 0x9f000000)
+    if (word & 0x9f00_0000) == 0x9000_0000 {
+        let immlo = ((word >> 29) & 0x3) as i64;
+        let immhi = (((word >> 5) & 0x7_ffff) as i32) << 13 >> 13;
+        let page_off = ((immhi as i64) << 2 | immlo) << 12;
+        let page = ((pc & !0xfff) as i64).wrapping_add(page_off);
+        return NirOp::MovImm {
+            dst: format!("x{rd}"),
+            imm: page,
+        };
+    }
+    // B.cond (0x54000000 mask 0xff000010)
+    if (word & 0xff00_0010) == 0x5400_0000 {
+        let imm19 = (((word >> 5) & 0x7_ffff) as i32) << 13 >> 13;
+        let target = (pc as i64 + (imm19 as i64) * 4) as u64;
+        let cond_code = word & 0xf;
+        let cond_str = match cond_code {
+            0x0 => "eq",
+            0x1 => "ne",
+            0xa => "ge",
+            0xb => "lt",
+            0xc => "gt",
+            0xd => "le",
+            _ => "cond",
+        };
+        return NirOp::Branch {
+            cond: Some(format!("flags_{cond_str}")),
+            target,
+        };
+    }
+    // BLR Xn (0xd63f0000 mask 0xfffffc1f)
+    if (word & 0xffff_fc1f) == 0xd63f_0000 {
+        return NirOp::Call {
+            target: format!("(*x{rn})"),
+        };
+    }
     // ADD Xd, Xn, #imm12 (0x91000000 mask 0xff800000)
     if (word & 0xff80_0000) == 0x9100_0000 {
         let imm12 = ((word >> 10) & 0xfff) as i64;

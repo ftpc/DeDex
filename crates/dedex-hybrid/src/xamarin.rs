@@ -49,8 +49,31 @@ pub fn parse_dotnet_assembly(data: &[u8]) -> Result<DotNetAssemblyInfo> {
         .trim_end_matches('\0')
         .to_string();
 
+    let mut stream_names = Vec::new();
+    let hdr_off = ver_start.saturating_add((ver_len + 3) & !3);
+    if hdr_off + 4 <= data.len() {
+        let stream_count = u16::from_le_bytes([data[hdr_off + 2], data[hdr_off + 3]]) as usize;
+        let mut cur = hdr_off + 4;
+        for _ in 0..stream_count.min(32) {
+            if cur + 8 >= data.len() {
+                break;
+            }
+            cur += 8; // skip offset + size
+            let name_start = cur;
+            while cur < data.len() && data[cur] != 0 && cur - name_start < 64 {
+                cur += 1;
+            }
+            if cur > name_start {
+                stream_names.push(String::from_utf8_lossy(&data[name_start..cur]).into_owned());
+            }
+            // Advance past null terminator and align to 4-byte boundary
+            cur += 1;
+            cur = (cur + 3) & !3;
+        }
+    }
+
     Ok(DotNetAssemblyInfo {
         runtime_version,
-        stream_names: vec!["#~".to_string(), "#Strings".to_string()],
+        stream_names,
     })
 }

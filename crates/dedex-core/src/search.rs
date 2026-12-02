@@ -1,6 +1,6 @@
 //! Fast ripgrep/MeiliSearch-inspired symbol & string search index for DeDex.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -74,19 +74,18 @@ impl SymbolIndex {
                 .collect();
         }
 
-        // Intersect trigram posting lists for fast sub-millisecond lookup
-        let mut candidates: Option<BTreeSet<usize>> = None;
+        // Intersect sorted trigram posting lists without BTreeSet allocations
+        let mut candidates: Option<Vec<usize>> = None;
         for w in q_bytes.windows(3) {
             let key = [w[0], w[1], w[2]];
             let Some(postings) = self.trigrams.get(&key) else {
                 return Vec::new();
             };
-            let set: BTreeSet<usize> = postings.iter().copied().collect();
             candidates = Some(match candidates {
-                Some(prev) => prev.intersection(&set).copied().collect(),
-                None => set,
+                Some(prev) => intersect_sorted(&prev, postings),
+                None => postings.clone(),
             });
-            if candidates.as_ref().is_some_and(BTreeSet::is_empty) {
+            if candidates.as_ref().is_some_and(Vec::is_empty) {
                 return Vec::new();
             }
         }
@@ -114,6 +113,23 @@ impl SymbolIndex {
         scored.sort_by_key(|(s, _)| *s);
         scored.into_iter().take(limit).map(|(_, it)| it).collect()
     }
+}
+
+fn intersect_sorted(a: &[usize], b: &[usize]) -> Vec<usize> {
+    let mut out = Vec::with_capacity(a.len().min(b.len()));
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                out.push(a[i]);
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    out
 }
 
 fn fuzzy_score(haystack: &str, needle: &str) -> Option<usize> {

@@ -62,6 +62,15 @@ pub fn run_security_playbook(
                 evidence: mf.exported_components.join(", "),
             });
         }
+        if mf.xml_text.contains("usesCleartextTraffic=\"true\"") {
+            findings.push(AuditFinding {
+                rule_id: "MASVS-NETWORK-1".to_string(),
+                masvs_or_mitre: "CWE-319".to_string(),
+                severity: Severity::Medium,
+                title: "Cleartext HTTP traffic permitted (usesCleartextTraffic=true)".to_string(),
+                evidence: format!("package={}", mf.package_name),
+            });
+        }
         for perm in &mf.permissions {
             if perm.ends_with("BIND_ACCESSIBILITY_SERVICE")
                 || perm.ends_with("SYSTEM_ALERT_WINDOW")
@@ -94,6 +103,33 @@ pub fn run_security_playbook(
                 masvs_or_mitre: "T1407 Dynamic Code Loading".to_string(),
                 severity: Severity::Medium,
                 title: "Dynamic DEX class loading API referenced".to_string(),
+                evidence: s.clone(),
+            });
+        } else if s.contains("http://")
+            && !s.starts_with("http://schemas.android.com")
+            && !s.starts_with("http://www.w3.org")
+        {
+            findings.push(AuditFinding {
+                rule_id: "MASVS-NETWORK-1-URL".to_string(),
+                masvs_or_mitre: "CWE-319".to_string(),
+                severity: Severity::Low,
+                title: "Hardcoded cleartext HTTP URL in DEX strings".to_string(),
+                evidence: s.clone(),
+            });
+        } else if s.contains("X509TrustManager") || s.contains("ALLOW_ALL_HOSTNAME_VERIFIER") {
+            findings.push(AuditFinding {
+                rule_id: "MASVS-NETWORK-3".to_string(),
+                masvs_or_mitre: "CWE-295".to_string(),
+                severity: Severity::High,
+                title: "Custom TrustManager / hostname verifier pattern detected".to_string(),
+                evidence: s.clone(),
+            });
+        } else if s.contains("addJavascriptInterface") {
+            findings.push(AuditFinding {
+                rule_id: "MASVS-PLATFORM-2".to_string(),
+                masvs_or_mitre: "CWE-749".to_string(),
+                severity: Severity::Medium,
+                title: "WebView JavaScript bridge (addJavascriptInterface) referenced".to_string(),
                 evidence: s.clone(),
             });
         }

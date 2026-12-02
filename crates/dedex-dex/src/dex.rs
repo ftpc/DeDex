@@ -109,6 +109,7 @@ pub struct CodeItem {
     pub registers_size: u16,
     pub ins_size: u16,
     pub outs_size: u16,
+    pub debug_info_off: u32,
     pub insns: Vec<u16>,
     pub tries: Vec<TryItem>,
     pub catch_handlers: Vec<CatchHandler>,
@@ -298,6 +299,44 @@ impl<'a> DexFile<'a> {
         Ok((return_type, params))
     }
 
+    /// Reads class-level annotation type descriptors from `class_defs[idx].annotations_off`.
+    pub fn class_annotation_types(&self, idx: u32) -> Result<Vec<String>> {
+        if idx >= self.header.class_defs_size {
+            return Err(DedexError::BoundsExceeded {
+                context: "DEX class_defs",
+                offset: idx as usize,
+                needed: 32,
+            });
+        }
+        let off = self.header.class_defs_off as usize + (idx as usize) * 32;
+        let annotations_off = read_u32(self.data, off + 20)? as usize;
+        if annotations_off == 0 || annotations_off + 16 > self.data.len() {
+            return Ok(Vec::new());
+        }
+        let class_ann_set_off = read_u32(self.data, annotations_off)? as usize;
+        if class_ann_set_off == 0 || class_ann_set_off + 4 > self.data.len() {
+            return Ok(Vec::new());
+        }
+        let size = read_u32(self.data, class_ann_set_off)? as usize;
+        let mut out = Vec::new();
+        for i in 0..size.min(256) {
+            let item_ptr_off = class_ann_set_off + 4 + i * 4;
+            if item_ptr_off + 4 > self.data.len() {
+                break;
+            }
+            let ann_item_off = read_u32(self.data, item_ptr_off)? as usize;
+            if ann_item_off + 1 < self.data.len() {
+                let mut cur = ann_item_off + 1; // skip visibility byte
+                if let Ok(type_idx) = read_uleb128(self.data, &mut cur) {
+                    if let Ok(desc) = self.type_desc(type_idx) {
+                        out.push(desc);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Reads `class_defs[idx]` into a `ClassOutline`.
     pub fn class_outline(&self, idx: u32) -> Result<ClassOutline> {
         if idx >= self.header.class_defs_size {
@@ -370,34 +409,43 @@ impl<'a> DexFile<'a> {
     /// Reads a method `code_item` at `code_off`.
     pub fn code_item(&self, code_off: u32) -> Result<CodeItem> {
         let off = code_off as usize;
-        let (registers_size, ins_size, outs_size, tries_size, insns_size, insns_start) =
-            if self.header.is_compact_dex {
-                let hdr = crate::cdex::parse_cdex_code_item_header(self.data, off)?;
-                (
-                    hdr.registers_size,
-                    hdr.ins_size,
-                    hdr.outs_size,
-                    hdr.tries_size,
-                    hdr.insns_size,
-                    hdr.insns_start,
-                )
-            } else {
-                if off + 16 > self.data.len() {
-                    return Err(DedexError::BoundsExceeded {
-                        context: "DEX code_item",
-                        offset: off,
-                        needed: 16,
-                    });
-                }
-                (
-                    read_u16(self.data, off)?,
-                    read_u16(self.data, off + 2)?,
-                    read_u16(self.data, off + 4)?,
-                    read_u16(self.data, off + 6)? as usize,
-                    read_u32(self.data, off + 12)? as usize,
-                    off + 16,
-                )
-            };
+        let (
+            registers_size,
+            ins_size,
+            outs_size,
+            tries_size,
+            debug_info_off,
+            insns_size,
+            insns_start,
+        ) = if self.header.is_compact_dex {
+            let hdr = crate::cdex::parse_cdex_code_item_header(self.data, off)?;
+            (
+                hdr.registers_size,
+                hdr.ins_size,
+                hdr.outs_size,
+                hdr.tries_size,
+                0u32,
+                hdr.insns_size,
+                hdr.insns_start,
+            )
+        } else {
+            if off + 16 > self.data.len() {
+                return Err(DedexError::BoundsExceeded {
+                    context: "DEX code_item",
+                    offset: off,
+                    needed: 16,
+                });
+            }
+            (
+                read_u16(self.data, off)?,
+                read_u16(self.data, off + 2)?,
+                read_u16(self.data, off + 4)?,
+                read_u16(self.data, off + 6)? as usize,
+                read_u32(self.data, off + 8)?,
+                read_u32(self.data, off + 12)? as usize,
+                off + 16,
+            )
+        };
         let insns_bytes = insns_size.saturating_mul(2);
         if insns_start.saturating_add(insns_bytes) > self.data.len() {
             return Err(DedexError::BoundsExceeded {
@@ -473,10 +521,27 @@ impl<'a> DexFile<'a> {
             registers_size,
             ins_size,
             outs_size,
+            debug_info_off,
             insns,
             tries,
             catch_handlers,
         })
+    }
+
+    /// Reads `(line_start, param_names)` from a DEX `debug_info_item` at `debug_info_off`.
+    pub fn debug_info_header(&self, debug_info_off: u32) -> Option<(u32, Vec<Option<String>>)> {
+        if debug_info_off == 0 || (debug_info_off as usize) >= self.data.len() {
+            return None;
+        }
+        let mut cur = debug_info_off as usize;
+        let line_start = read_uleb128(self.data, &mut cur).ok()?;
+        let params_size = read_uleb128(self.data, &mut cur).ok()?.min(256);
+        let mut param_names = Vec::with_capacity(params_size as usize);
+        for _ in 0..params_size {
+            let idx = read_uleb128p1(self.data, &mut cur).ok()?;
+            param_names.push(idx.and_then(|i| self.string(i).ok()));
+        }
+        Some((line_start, param_names))
     }
 }
 
