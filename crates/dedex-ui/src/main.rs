@@ -708,12 +708,31 @@ impl DedexApp {
                     return;
                 }
                 "Fission" => {
-                    let ps = "Get-ChildItem 'dedex_tools\\fission' -Recurse -Filter 'Cargo.toml' | Select-Object -First 1 -ExpandProperty FullName".to_string();
+                    let in_dir = format!("dedex_out\\{safe_stem}_fission_in");
+                    let _ = std::fs::create_dir_all(&in_dir);
+                    let mut input_paths = Vec::new();
+                    for (lib_name, raw) in &self.loaded_so_buffers {
+                        let base = lib_name.rsplit(['/', '\\']).next().unwrap_or("lib.so");
+                        let dest = Path::new(&in_dir).join(base);
+                        if std::fs::write(&dest, raw).is_ok() {
+                            input_paths.push(dest.display().to_string());
+                        }
+                    }
+                    if input_paths.is_empty() && !target.is_empty() {
+                        input_paths.push(target);
+                    }
+                    let first_target = input_paths.first().cloned().unwrap_or_default();
+                    let ps = format!(
+                        "$exe = Get-ChildItem 'dedex_tools\\fission' -Recurse -Filter '*fission*.exe' | Where-Object {{ $_.FullName -match 'release' }} | Select-Object -First 1 -ExpandProperty FullName; \
+                         if (-not $exe) {{ $exe = Get-ChildItem 'dedex_tools\\fission' -Recurse -Filter '*.exe' | Where-Object {{ $_.FullName -match 'release' }} | Select-Object -First 1 -ExpandProperty FullName }}; \
+                         if (-not $exe) {{ throw 'Fission executable not built yet. Re-run Download & Install in Marketplace.' }}; \
+                         & $exe decompile '{first_target}'"
+                    );
                     self.spawn_bg_command(
-                        "Inspect Fission Workspace",
+                        "Decompile with Fission",
                         "powershell",
                         vec!["-NoProfile".into(), "-Command".into(), ps],
-                        15,
+                        180,
                     );
                     return;
                 }
@@ -1058,14 +1077,23 @@ impl DedexApp {
 
     fn download_marketplace_tool(&mut self, tool: MarketplaceTool) {
         let dest_dir = format!("dedex_tools\\{}", tool.id);
+        let timeout_secs = if tool.id == "fission" { 360 } else { 180 };
+        let build_fission = if tool.id == "fission" {
+            format!(
+                "; $toml = Get-ChildItem '{dest_dir}' -Recurse -Filter 'Cargo.toml' | Sort-Object {{ $_.FullName.Length }} | Select-Object -First 1 -ExpandProperty FullName; \
+                 if ($toml) {{ cargo build --release --manifest-path $toml }}"
+            )
+        } else {
+            String::new()
+        };
         let script = if let Some(zip_url) = tool.direct_zip_url {
             format!(
                 "$ErrorActionPreference='Stop'; \
                  New-Item -ItemType Directory -Force -Path '{dest_dir}' | Out-Null; \
                  $outZip = Join-Path '{dest_dir}' '{id}.zip'; \
-                 Invoke-WebRequest -Uri '{zip_url}' -OutFile $outZip; \
-                 Expand-Archive -Path $outZip -DestinationPath '{dest_dir}' -Force; \
-                 Remove-Item $outZip -Force; \
+                 if (-not (Test-Path $outZip)) {{ Invoke-WebRequest -Uri '{zip_url}' -OutFile $outZip }}; \
+                 tar -xf $outZip -C '{dest_dir}'; \
+                 Remove-Item $outZip -Force -ErrorAction SilentlyContinue{build_fission}; \
                  Write-Output 'Installed {name} into {dest_dir}'",
                 id = tool.id,
                 name = tool.name,
@@ -1074,7 +1102,7 @@ impl DedexApp {
             let ext = tool.asset_ext;
             let expand = if ext == ".zip" {
                 format!(
-                    "Expand-Archive -Path $outFile -DestinationPath '{dest_dir}' -Force; Remove-Item $outFile -Force;"
+                    "tar -xf $outFile -C '{dest_dir}'; Remove-Item $outFile -Force -ErrorAction SilentlyContinue;"
                 )
             } else {
                 String::new()
@@ -1098,7 +1126,7 @@ impl DedexApp {
             &format!("Download {}", tool.name),
             "powershell",
             vec!["-NoProfile".into(), "-Command".into(), script],
-            180,
+            timeout_secs,
         );
     }
 

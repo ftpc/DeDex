@@ -95,13 +95,33 @@ pub const MARKETPLACE_TOOLS: &[MarketplaceTool] = &[
     },
 ];
 
-/// Returns true if a Marketplace tool has been downloaded into `dedex_tools/<id>/`.
+fn has_runnable_artifact(dir: &Path, depth: u8) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            if has_runnable_artifact(&p, depth + 1) {
+                return true;
+            }
+        } else if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+            let ext_low = ext.to_ascii_lowercase();
+            if matches!(ext_low.as_str(), "exe" | "bat" | "jar") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns true if a Marketplace tool has been extracted/built in `dedex_tools/<id>/`.
 pub fn is_tool_installed(id: &str) -> bool {
     let tool_dir = Path::new("dedex_tools").join(id);
-    tool_dir.exists()
-        && std::fs::read_dir(&tool_dir)
-            .map(|mut d| d.next().is_some())
-            .unwrap_or(false)
+    tool_dir.exists() && has_runnable_artifact(&tool_dir, 0)
 }
 
 /// Lists all downloaded external decompilers available in `dedex_tools/`.
