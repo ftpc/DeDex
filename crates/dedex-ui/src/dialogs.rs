@@ -108,7 +108,7 @@ pub enum ActiveDialog {
     About,
 }
 
-/// Renders the active modal dialog window with Minimize (collapsible), Maximize, and Close controls.
+/// Renders the active modal dialog window with native titlebar close & collapsible minimize.
 #[allow(clippy::too_many_arguments)]
 pub fn show_dialog(
     ctx: &egui::Context,
@@ -117,7 +117,6 @@ pub fn show_dialog(
     max_blocks: &mut usize,
     dark_mode: &mut bool,
     adb_path: &mut String,
-    dialog_maximized: &mut bool,
     status_msg: &mut String,
     icon_tex: Option<&egui::TextureHandle>,
 ) -> Option<MarketplaceAction> {
@@ -138,33 +137,18 @@ pub fn show_dialog(
         ActiveDialog::About => "ℹ About DeDex",
     };
 
-    let width = if *dialog_maximized {
-        1100.0
-    } else if *active == ActiveDialog::Marketplace {
-        700.0
+    let width = if *active == ActiveDialog::Marketplace {
+        740.0
     } else {
         560.0
     };
 
     egui::Window::new(title)
         .open(&mut open)
-        .collapsible(true) // Minimize / collapse toggle
+        .collapsible(true)
         .resizable(true)
         .default_width(width)
         .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("✖ Close").clicked() {
-                        *active = ActiveDialog::None;
-                    }
-                    let max_lbl = if *dialog_maximized { "🗗 Restore" } else { "🗖 Maximize" };
-                    if ui.small_button(max_lbl).clicked() {
-                        *dialog_maximized = !*dialog_maximized;
-                    }
-                });
-            });
-            ui.separator();
-
             match active {
                 ActiveDialog::Shortcuts => {
                     egui::Grid::new("shortcuts_grid").striped(true).show(ui, |ui| {
@@ -228,60 +212,176 @@ pub fn show_dialog(
                     ui.monospace("import dedex\npkg = dedex.open_package_json(\"app.apk\")");
                 }
                 ActiveDialog::Marketplace => {
-                    ui.strong("Download External Decompilers & Android RE Tools");
-                    ui.small("Downloads are saved into `dedex_tools/<tool>/` in the background without blocking the UI.");
-                    ui.separator();
-                    egui::ScrollArea::vertical().max_height(430.0).show(ui, |ui| {
-                        for tool in MARKETPLACE_TOOLS {
-                            let tool_dir = Path::new("dedex_tools").join(tool.id);
-                            let installed = tool_dir.exists()
-                                && std::fs::read_dir(&tool_dir)
-                                    .map(|mut d| d.next().is_some())
-                                    .unwrap_or(false);
+                    ui.set_min_width(680.0);
+                    let is_dark = *dark_mode;
+                    let card_bg = if is_dark {
+                        egui::Color32::from_rgb(33, 38, 48)
+                    } else {
+                        egui::Color32::from_rgb(245, 247, 251)
+                    };
+                    let card_border = if is_dark {
+                        egui::Color32::from_rgb(56, 64, 80)
+                    } else {
+                        egui::Color32::from_rgb(208, 215, 226)
+                    };
+                    let title_col = if is_dark {
+                        egui::Color32::from_rgb(240, 246, 252)
+                    } else {
+                        egui::Color32::from_rgb(24, 30, 40)
+                    };
+                    let desc_col = if is_dark {
+                        egui::Color32::from_rgb(176, 186, 200)
+                    } else {
+                        egui::Color32::from_rgb(75, 85, 99)
+                    };
+                    let url_col = if is_dark {
+                        egui::Color32::from_rgb(97, 175, 239)
+                    } else {
+                        egui::Color32::from_rgb(9, 105, 218)
+                    };
 
-                            egui::Frame::group(ui.style()).show(ui, |ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.strong(tool.name);
-                                    ui.label(format!("[{}]", tool.category));
-                                    if installed {
-                                        ui.colored_label(
-                                            egui::Color32::from_rgb(46, 160, 67),
-                                            "● Installed",
-                                        );
-                                    } else {
-                                        ui.colored_label(
-                                            egui::Color32::from_gray(140),
-                                            "○ Not downloaded",
-                                        );
-                                    }
-                                });
-                                ui.label(tool.description);
-                                ui.small(tool.url);
-                                ui.horizontal_wrapped(|ui| {
-                                    if ui
-                                        .button("⬇ Download & Install")
-                                        .on_hover_text(format!("Download into {}", tool_dir.display()))
-                                        .clicked()
-                                    {
-                                        action = Some(MarketplaceAction::Download(*tool));
-                                    }
-                                    if ui.button("🌐 Open Page").clicked() {
-                                        action = Some(MarketplaceAction::OpenUrl(tool.url.to_string()));
-                                    }
-                                    if tool.id == "adb" {
-                                        let local_adb = tool_dir.join("platform-tools").join("adb.exe");
-                                        if local_adb.exists()
-                                            && ui.button("✅ Use This ADB").clicked()
-                                        {
-                                            *adb_path = local_adb.display().to_string();
-                                            *status_msg = format!("ADB path set to {}", adb_path);
-                                        }
-                                    }
-                                });
-                            });
-                            ui.add_space(4.0);
-                        }
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("External Decompilers & Android RE Tools")
+                                .strong()
+                                .size(15.0)
+                                .color(title_col),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new("Saved to dedex_tools/<tool>/")
+                                    .small()
+                                    .color(desc_col),
+                            );
+                        });
                     });
+                    ui.add_space(6.0);
+
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .max_height(460.0)
+                        .show(ui, |ui| {
+                            let full_w = ui.available_width();
+                            for tool in MARKETPLACE_TOOLS {
+                                let tool_dir = Path::new("dedex_tools").join(tool.id);
+                                let installed = tool_dir.exists()
+                                    && std::fs::read_dir(&tool_dir)
+                                        .map(|mut d| d.next().is_some())
+                                        .unwrap_or(false);
+                                let badge_col = match tool.id {
+                                    "jd-gui" | "jadx" => egui::Color32::from_rgb(56, 139, 253),
+                                    "fission" => egui::Color32::from_rgb(163, 113, 247),
+                                    "apktool" => egui::Color32::from_rgb(45, 180, 190),
+                                    "adb" => egui::Color32::from_rgb(63, 185, 80),
+                                    _ => egui::Color32::from_rgb(210, 153, 34),
+                                };
+
+                                egui::Frame::none()
+                                    .fill(card_bg)
+                                    .stroke(egui::Stroke::new(1.0_f32, card_border))
+                                    .rounding(8.0)
+                                    .inner_margin(egui::Margin::symmetric(14.0, 10.0))
+                                    .show(ui, |ui| {
+                                        ui.set_width((full_w - 30.0).max(300.0));
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(tool.name)
+                                                    .strong()
+                                                    .size(14.5)
+                                                    .color(title_col),
+                                            );
+                                            egui::Frame::none()
+                                                .fill(badge_col.linear_multiply(0.22))
+                                                .stroke(egui::Stroke::new(1.0_f32, badge_col))
+                                                .rounding(4.0)
+                                                .inner_margin(egui::Margin::symmetric(6.0, 1.5))
+                                                .show(ui, |ui| {
+                                                    ui.label(
+                                                        egui::RichText::new(tool.category)
+                                                            .small()
+                                                            .color(badge_col),
+                                                    );
+                                                });
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if installed {
+                                                        ui.colored_label(
+                                                            egui::Color32::from_rgb(63, 185, 80),
+                                                            "● Installed",
+                                                        );
+                                                    } else {
+                                                        ui.colored_label(
+                                                            desc_col,
+                                                            "○ Not downloaded",
+                                                        );
+                                                    }
+                                                },
+                                            );
+                                        });
+                                        ui.add_space(3.0);
+                                        ui.label(
+                                            egui::RichText::new(tool.description)
+                                                .color(desc_col),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(tool.url)
+                                                .small()
+                                                .color(url_col),
+                                        );
+                                        ui.add_space(6.0);
+                                        ui.horizontal(|ui| {
+                                            let dl_btn = egui::Button::new(
+                                                egui::RichText::new("⬇ Download & Install")
+                                                    .color(egui::Color32::WHITE)
+                                                    .strong(),
+                                            )
+                                            .fill(egui::Color32::from_rgb(31, 111, 235))
+                                            .rounding(5.0);
+                                            if ui
+                                                .add(dl_btn)
+                                                .on_hover_text(format!(
+                                                    "Download into {}",
+                                                    tool_dir.display()
+                                                ))
+                                                .clicked()
+                                            {
+                                                action = Some(MarketplaceAction::Download(*tool));
+                                            }
+                                            let open_btn = egui::Button::new("🌐 Open Page")
+                                                .rounding(5.0);
+                                            if ui.add(open_btn).clicked() {
+                                                action = Some(MarketplaceAction::OpenUrl(
+                                                    tool.url.to_string(),
+                                                ));
+                                            }
+                                            if tool.id == "adb" {
+                                                let local_adb = tool_dir
+                                                    .join("platform-tools")
+                                                    .join("adb.exe");
+                                                if local_adb.exists() {
+                                                    let use_btn = egui::Button::new(
+                                                        egui::RichText::new("✅ Use This ADB")
+                                                            .color(egui::Color32::WHITE)
+                                                            .strong(),
+                                                    )
+                                                    .fill(egui::Color32::from_rgb(35, 134, 54))
+                                                    .rounding(5.0);
+                                                    if ui.add(use_btn).clicked() {
+                                                        *adb_path =
+                                                            local_adb.display().to_string();
+                                                        *status_msg = format!(
+                                                            "ADB path set to {}",
+                                                            adb_path
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        });
+                                    });
+                                ui.add_space(6.0);
+                            }
+                        });
                 }
                 ActiveDialog::Settings => {
                     ui.checkbox(dark_mode, "🌙 Dark Theme (Ctrl+T)");

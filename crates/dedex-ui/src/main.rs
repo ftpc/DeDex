@@ -202,7 +202,6 @@ pub struct DedexApp {
     center_maximized: bool,
     dark_mode: bool,
     active_dialog: ActiveDialog,
-    dialog_maximized: bool,
     focus_search_next: bool,
     max_insns: usize,
     max_blocks: usize,
@@ -256,7 +255,6 @@ impl Default for DedexApp {
             center_maximized: false,
             dark_mode: true,
             active_dialog: ActiveDialog::None,
-            dialog_maximized: false,
             focus_search_next: false,
             max_insns: 250_000,
             max_blocks: 32_768,
@@ -2257,7 +2255,6 @@ impl eframe::App for DedexApp {
             &mut self.max_blocks,
             &mut self.dark_mode,
             &mut self.adb_path,
-            &mut self.dialog_maximized,
             &mut self.status_msg,
             self.icon_tex.as_ref(),
         );
