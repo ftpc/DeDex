@@ -128,10 +128,38 @@ fn has_runnable_artifact(dir: &Path, depth: u8) -> bool {
     false
 }
 
+fn has_release_exe(dir: &Path, depth: u8) -> bool {
+    if depth > 5 {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            if has_release_exe(&p, depth + 1) {
+                return true;
+            }
+        } else if p.extension().and_then(|e| e.to_str()) == Some("exe")
+            && p.to_string_lossy().to_ascii_lowercase().contains("release")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Returns true if a Marketplace tool has been extracted/built in `dedex_tools/<id>/`.
 pub fn is_tool_installed(id: &str) -> bool {
     let tool_dir = Path::new("dedex_tools").join(id);
-    tool_dir.exists() && has_runnable_artifact(&tool_dir, 0)
+    if !tool_dir.exists() {
+        return false;
+    }
+    if id == "fission" {
+        return has_release_exe(&tool_dir, 0);
+    }
+    has_runnable_artifact(&tool_dir, 0)
 }
 
 /// Lists all downloaded external decompilers available in `dedex_tools/`.

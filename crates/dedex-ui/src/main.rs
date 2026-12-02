@@ -1155,6 +1155,8 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
                  $toml = Get-ChildItem '{dest_dir}' -Recurse -Filter 'Cargo.toml' | Sort-Object {{ $_.FullName.Length }} | Select-Object -First 1 -ExpandProperty FullName; \
                  if ($toml -and (Test-Path $cargo)) {{ \
                    $step = 88; \
+                   $prevEap = $ErrorActionPreference; \
+                   $ErrorActionPreference = 'Continue'; \
                    & $cargo build --release -p fission-cli --manifest-path $toml 2>&1 | ForEach-Object {{ \
                      $ln = $_.ToString(); \
                      if ($ln -match 'Compiling\\s+([^\\s]+)') {{ \
@@ -1170,7 +1172,9 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
                          Write-Output ('DEDEX_PROGRESS:' + $step + '|Building Fission: ' + $Matches[1]) \
                        }} \
                      }}; \
-                   }} \
+                   }}; \
+                   $ErrorActionPreference = $prevEap; \
+                   if ($LASTEXITCODE -ne 0) {{ throw ('Fission cargo build failed with exit code ' + $LASTEXITCODE) }} \
                  }};"
             )
         } else {
