@@ -56,4 +56,30 @@ mod tests {
         assert_eq!(fields[0], (1, ProtoValue::Varint(42)));
         assert_eq!(fields[1], (2, ProtoValue::Bytes(b"hi")));
     }
+
+    #[test]
+    fn test_proguard_overloaded_method_retrace() {
+        let txt = "com.example.Foo -> a.b:\n    void bar(int) -> a\n    void bar(java.lang.String) -> a\n";
+        let map = ProguardMapping::parse(txt);
+        assert_eq!(map.retrace_class("a.b"), "com.example.Foo");
+        assert_eq!(map.retrace_method_with_params("a.b", "a", "int"), "bar");
+        assert_eq!(
+            map.retrace_method_with_params("a.b", "a", "java.lang.String"),
+            "bar"
+        );
+    }
+
+    #[test]
+    fn test_cdex_code_item_header_parse() {
+        // fields: regs_diff=1 (0x1000), ins=1 (0x0100), outs=0, tries=0 -> 0x1100
+        // insns_count_and_flags: insns=2 (2 << 5 = 0x0040), flags=0 -> 0x0040
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&0x1100u16.to_le_bytes());
+        buf.extend_from_slice(&0x0040u16.to_le_bytes());
+        let hdr = cdex::parse_cdex_code_item_header(&buf, 0).expect("cdex hdr");
+        assert_eq!(hdr.registers_size, 2);
+        assert_eq!(hdr.ins_size, 1);
+        assert_eq!(hdr.insns_size, 2);
+        assert_eq!(hdr.insns_start, 4);
+    }
 }

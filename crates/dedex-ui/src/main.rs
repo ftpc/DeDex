@@ -529,6 +529,7 @@ impl DedexApp {
 
             for (d_idx, raw) in loaded_dex_buffers.iter().enumerate() {
                 if let Ok(dex) = DexFile::parse(raw) {
+                    let mut indexed_strings = 0usize;
                     for s_idx in 0..dex.header().string_ids_size.min(20_000) {
                         if let Ok(s) = dex.string(s_idx) {
                             if s.contains("AES")
@@ -536,8 +537,20 @@ impl DedexApp {
                                 || s.contains("InMemoryDexClassLoader")
                                 || s.contains("http://")
                                 || s.contains("TrustManager")
+                                || s.contains("X509TrustManager")
+                                || s.contains("ALLOW_ALL_HOSTNAME_VERIFIER")
+                                || s.contains("addJavascriptInterface")
                             {
-                                observed_strings.push(s);
+                                observed_strings.push(s.clone());
+                            }
+                            if indexed_strings < 5_000 && s.len() >= 4 && !s.starts_with('L') {
+                                symbol_index.insert(IndexedItem {
+                                    kind: "string",
+                                    text: s,
+                                    source: format!("dex[{d_idx}]"),
+                                    offset: Some(s_idx as u64),
+                                });
+                                indexed_strings += 1;
                             }
                         }
                     }
@@ -1727,10 +1740,26 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
                         }
                     } else {
                         for hit in self.symbol_index.fuzzy_search(&self.search_query, 200) {
-                            let selected =
-                                self.selected_class.as_deref() == Some(hit.text.as_str());
-                            if ui.selectable_label(selected, &hit.text).clicked() {
-                                clicked = Some(hit.text.clone());
+                            if hit.kind == "class" {
+                                let selected =
+                                    self.selected_class.as_deref() == Some(hit.text.as_str());
+                                if ui.selectable_label(selected, &hit.text).clicked() {
+                                    clicked = Some(hit.text.clone());
+                                }
+                            } else {
+                                let preview = if hit.text.len() > 72 {
+                                    format!("[str] \"{}...\"", &hit.text[..72])
+                                } else {
+                                    format!("[str] \"{}\"", hit.text)
+                                };
+                                if ui
+                                    .small_button(&preview)
+                                    .on_hover_text("Click to copy string")
+                                    .clicked()
+                                {
+                                    ui.ctx().copy_text(hit.text.clone());
+                                    self.status_msg = format!("Copied string from {}", hit.source);
+                                }
                             }
                         }
                     }

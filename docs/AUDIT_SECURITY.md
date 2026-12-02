@@ -12,7 +12,7 @@ DeDex routinely processes **untrusted, tampered, and malicious APKs/binaries**. 
 | **Malformed AXML / ARSC / DEX / ELF** | Integer overflow, out-of-bounds slice panic, infinite ULEB128/offset loops | 100% safe Rust (`#![forbid(unsafe_code)]` in all parser crates); checked arithmetic (`checked_add`, `get()`); bounded recursion/loop counters |
 | **Obfuscated CFG DoS** | Exponential blowup or stack overflow in loop/region structuring | Per-method instruction & time budgets; iterative (non-recursive) graph algorithms; automatic Tier 2/5 fallback |
 | **Malicious Payload in Micro-Emulator** | Host filesystem, network, or process escape during Tier 4/Stage 3 emulation | **Zero-capability sandbox:** `dedex-verify` has no syscalls, no host FS, no network, strict memory cap (e.g., 16 MB), and deterministic fuel/step limit |
-| **Path Traversal on Export (`dedex decomp -o`)** | Class/resource names containing `../` or Windows reserved names overwriting host files | Canonical path sanitization; reject/mangle traversal segments; enforce output root containment |
+| **Path Traversal on Export (`dedex decomp --out`)** | Class/resource names containing `../` or Windows reserved names overwriting host files | Canonical path sanitization; reject/mangle traversal segments; enforce output root containment |
 | **MCP / Agent Prompt Injection** | Malicious strings inside APK (`AndroidManifest.xml`, class names, comments) hijacking AI agents | Strict JSON schema wrapping; treat all extracted APK strings as untrusted data; never auto-execute shell commands from APK content |
 | **Untrusted Plugins** | Malicious third-party decryptor plugin compromising host | Default plugin runtime is **Wasm (`wasmtime`)** with WASI capabilities disabled unless explicitly granted |
 

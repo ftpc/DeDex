@@ -1,5 +1,18 @@
 # Release Notes — DeDex
 
+## v0.1.1 (Accuracy, Verification & IDE Polish)
+
+- **Dalvik, CDEX & IR Accuracy (`dedex-dex`, `dedex-dalvik-ir`, `dedex-core`):**
+  - Wired Compact DEX (`cdex`) `code_item` preheader decoding, `debug_info_item` header parsing, 6-byte CESU-8 surrogate decoding, `@kotlin.Metadata` `BitEncoding` unpacking, and overload-safe `ProguardMapping::retrace_method_with_params`.
+  - Added missing multi-word Dalvik opcodes (`0x06`, `0x09`, `0x19`, `0x24..=0x26`, `0x2d..=0x31`, `0xfe..=0xff`), distinct unary ops (`0x7b..=0x8f`), `ControlFlowGraph::build_with_code_item` (catch handlers + switch targets), SSA `Phi` nodes & `this`/`p0..pN` parameter binding, grouped `TryCatch` regions, `InvokeKind` Java dispatch, and `SymbolIndex` zero-allocation sorted posting intersection.
+- **Honest Reverification (`dedex-verify`):** Stopped marking methods with unsupported opcodes as `Verified`; `reverify_method_equivalence` now reports `Partial` whenever emulation hits unsupported instructions.
+- **Container, Native ELF, JNI & Hybrid (`dedex-container`, `dedex-native`, `dedex-jni`, `dedex-hybrid`):**
+  - Added AAB `compiled_item` primitive decoding, AXML `RES_XML_RESOURCE_MAP_TYPE` + XML escaping + float/color formatting, ELF `PT_LOAD` `vaddr_to_offset`, `NirOp::Add` immediate fix, ARM32 `BL` target decoding, concrete `JNI_OnLoad` symbol scoping, BSJB `.NET` stream parsing, and IL2CPP v29+ header offset dispatch.
+- **CLI, MCP, Agent, Plugin & Desktop IDE (`dedex-cli`, `dedex-mcp`, `dedex-agent`, `dedex-plugin`, `dedex-ui`):**
+  - Added `dedex hybrid`, `dedex arsc`, `dedex decomp --out <dir>`, raw `.dex` support in `cmd_verify`, and JNI C signatures in `cmd_native`.
+  - Added MCP `inputSchema` definitions, `dedex_emulate_decrypt` execution, DEX string/CVE playbook rules (`dedex-agent`), and `RaaBridge` DEX caching (`dedex-plugin`).
+  - Added non-blocking background APK loading, Visual CFG graph painter, DEX string fuzzy search, clickable JNI Xrefs, Interactive Micro-Emulator (`F6`), ProGuard retracing, Plugin Marketplace (`JD-GUI`, `Apktool`, `JADX`, `ADB`, `Uber APK Signer`), and Uber APK Signer integration in `dedex-ui`.
+
 ## v0.1.0 (Initial Pure-Rust Release)
 
 **Release Date:** 2026-11-30  

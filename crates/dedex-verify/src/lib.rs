@@ -50,4 +50,21 @@ mod tests {
         assert!(res.divergences.is_empty());
         assert_eq!(res.tests_run, 6);
     }
+
+    #[test]
+    fn test_unsupported_op_reports_partial_not_verified() {
+        // 0000: invoke-static {}, method#0 (0x0071, 0x0000, 0x0000)
+        // 0003: return-void (0x000e)
+        let words = [0x0071u16, 0x0000u16, 0x0000u16, 0x000eu16];
+        let insns = decode_instructions(&words, 100);
+        let cfg = ControlFlowGraph::build(&insns, &[], &BudgetConfig::default()).expect("cfg");
+        let mut min_dex = vec![0u8; 112];
+        min_dex[0..8].copy_from_slice(b"dex\n039\0");
+        min_dex[32..36].copy_from_slice(&112u32.to_le_bytes());
+        min_dex[40..44].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        let dex = DexFile::parse(&min_dex).expect("dex");
+        let ssa = lift_to_ssa(&cfg, &dex);
+        let res = reverify_method_equivalence("callExternal()", &insns, &ssa);
+        assert_eq!(res.status, VerificationStatus::Partial);
+    }
 }
