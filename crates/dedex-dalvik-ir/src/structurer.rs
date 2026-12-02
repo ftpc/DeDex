@@ -133,20 +133,18 @@ pub fn structure_ssa_regions(ssa: &SsaMethod, tries: &[TryItem]) -> StructuredRe
             let fall_is_merge = pred_count.get(&fallthrough_b).copied().unwrap_or(0) > 1;
 
             let then_stmts = if !target_is_merge {
-                ssa.blocks
-                    .get(target_b)
-                    .filter(|_| visited.insert(target_b))
-                    .map(non_branch_stmts)
-                    .unwrap_or_default()
+                collect_linear_chain(ssa, target_b, &pred_count, &mut visited)
             } else {
                 Vec::new()
             };
 
             let else_branch = if !fall_is_merge && fallthrough_b != target_b {
-                ssa.blocks
-                    .get(fallthrough_b)
-                    .filter(|_| visited.insert(fallthrough_b))
-                    .map(|b| Box::new(StructuredRegion::Block(non_branch_stmts(b))))
+                let stmts = collect_linear_chain(ssa, fallthrough_b, &pred_count, &mut visited);
+                if stmts.is_empty() {
+                    None
+                } else {
+                    Some(Box::new(StructuredRegion::Block(stmts)))
+                }
             } else {
                 None
             };
@@ -200,6 +198,35 @@ pub fn structure_ssa_regions(ssa: &SsaMethod, tries: &[TryItem]) -> StructuredRe
     }
 
     StructuredRegion::Seq(regions)
+}
+
+fn collect_linear_chain(
+    ssa: &SsaMethod,
+    start_id: usize,
+    pred_count: &HashMap<usize, usize>,
+    visited: &mut HashSet<usize>,
+) -> Vec<SsaStmt> {
+    let mut out = Vec::new();
+    let mut cur = Some(start_id);
+    for _ in 0..16 {
+        let Some(bid) = cur else { break };
+        if !visited.insert(bid) {
+            break;
+        }
+        let Some(blk) = ssa.blocks.get(bid) else {
+            break;
+        };
+        out.extend(non_branch_stmts(blk));
+        if blk.succs.len() == 1 {
+            let next = blk.succs[0];
+            if pred_count.get(&next).copied().unwrap_or(0) <= 1 {
+                cur = Some(next);
+                continue;
+            }
+        }
+        break;
+    }
+    out
 }
 
 fn non_branch_stmts(block: &SsaBlock) -> Vec<SsaStmt> {

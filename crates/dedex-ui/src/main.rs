@@ -1166,6 +1166,61 @@ impl DedexApp {
         );
     }
 
+    fn rebuild_and_sign_apktool(&mut self) {
+        let p = self.path_input.trim().trim_matches('"').to_string();
+        let stem = Path::new(&p)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("app");
+        let safe_stem: String = stem
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        let apktool_dir = format!("dedex_out\\{safe_stem}_apktool");
+        if !Path::new(&apktool_dir).exists() {
+            self.status_msg = format!(
+                "Decoded folder '{apktool_dir}' not found. Select Apktool and run Decompile All first."
+            );
+            return;
+        }
+        let ps = format!(
+            "$apktool = Get-ChildItem 'dedex_tools\\apktool' -Recurse -Filter '*.jar' -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName; \
+             if (-not $apktool) {{ throw 'Apktool not installed. Download it from Plugins -> Marketplace.' }}; \
+             New-Item -ItemType Directory -Force -Path 'dedex_out\\rebuilt','dedex_out\\signed' | Out-Null; \
+             $unsigned = 'dedex_out\\rebuilt\\{safe_stem}-unsigned.apk'; \
+             & java -jar $apktool b '{apktool_dir}' -o $unsigned; \
+             if ($LASTEXITCODE -ne 0) {{ throw ('Apktool rebuild failed with exit code ' + $LASTEXITCODE) }}; \
+             $signer = Get-ChildItem 'dedex_tools\\uber-apk-signer' -Recurse -Filter '*.jar' -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName; \
+             if ($signer) {{ & java -jar $signer -a $unsigned -o 'dedex_out\\signed' }} else {{ Write-Output ('Rebuilt unsigned APK (install Uber APK Signer to auto-sign): ' + $unsigned) }}"
+        );
+        self.spawn_bg_command(
+            "Rebuild & Sign APK (Apktool + Uber Signer)",
+            "powershell",
+            vec!["-NoProfile".into(), "-Command".into(), ps],
+            180,
+        );
+    }
+
+    fn install_signed_apk(&mut self) {
+        let adb = if self.adb_path.trim().is_empty() {
+            "adb".to_string()
+        } else {
+            self.adb_path.trim().to_string()
+        };
+        let ps = format!(
+            "$apk = Get-ChildItem 'dedex_out\\signed' -Filter '*.apk' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1 -ExpandProperty FullName; \
+             if (-not $apk) {{ throw 'No signed APK found in dedex_out\\signed\\.' }}; \
+             Write-Output ('Installing ' + $apk); \
+             & '{adb}' install -r $apk"
+        );
+        self.spawn_bg_command(
+            "Install Signed APK (ADB)",
+            "powershell",
+            vec!["-NoProfile".into(), "-Command".into(), ps],
+            120,
+        );
+    }
+
     fn spawn_bg_command(
         &mut self,
         title: &str,
@@ -2342,6 +2397,14 @@ impl eframe::App for DedexApp {
                     }
                     if ui.button("🔏 Sign APK (Uber APK Signer)").clicked() {
                         self.run_uber_apk_signer();
+                        ui.close_menu();
+                    }
+                    if ui.button("📦 Rebuild & Sign APK (Apktool)").clicked() {
+                        self.rebuild_and_sign_apktool();
+                        ui.close_menu();
+                    }
+                    if ui.button("📲 Install Latest Signed APK (ADB)").clicked() {
+                        self.install_signed_apk();
                         ui.close_menu();
                     }
                     if ui.button("⚙ Configure ADB Path...").clicked() {

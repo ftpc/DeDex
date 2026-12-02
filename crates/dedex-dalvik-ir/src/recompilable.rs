@@ -38,6 +38,21 @@ pub fn emit_recompilable_java_unit(
             }
         }
     }
+    if !outline.interfaces.is_empty() {
+        let iface_names: Vec<String> = outline
+            .interfaces
+            .iter()
+            .filter_map(|i| TypeDescriptor::parse(i).map(|td| td.to_java_name()))
+            .collect();
+        if !iface_names.is_empty() {
+            let kw = if outline.access_flags.has(dedex_core::AccessFlags::INTERFACE) {
+                "extends"
+            } else {
+                "implements"
+            };
+            out.push_str(&format!(" {kw} {}", iface_names.join(", ")));
+        }
+    }
     out.push_str(" {\n");
 
     for f in outline

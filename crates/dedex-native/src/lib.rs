@@ -116,4 +116,27 @@ mod tests {
             .iter()
             .any(|op| matches!(op, NirOp::Bitwise { .. })));
     }
+
+    #[test]
+    fn test_add_immediate_c_output_no_fn_prefix() {
+        let hir = NativeFunctionHir {
+            name: "add_imm_fn".to_string(),
+            abi: AndroidAbi::Arm64V8a,
+            addr: 0x1000,
+            size: 8,
+            lift_mode: NativeLiftMode::Deep,
+            c_pseudocode: String::new(),
+            nir_ops: vec![
+                NirOp::Add {
+                    dst: "x0".to_string(),
+                    lhs: "x1".to_string(),
+                    rhs: "12".to_string(),
+                },
+                NirOp::Ret,
+            ],
+        };
+        let c = emit_recompilable_c_unit(&hir, None);
+        assert!(c.contains("x0 = x1 + 12;"));
+        assert!(!c.contains("fn_12"));
+    }
 }

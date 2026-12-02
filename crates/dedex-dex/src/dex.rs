@@ -299,6 +299,44 @@ impl<'a> DexFile<'a> {
         Ok((return_type, params))
     }
 
+    /// Reads class-level annotation type descriptors from `class_defs[idx].annotations_off`.
+    pub fn class_annotation_types(&self, idx: u32) -> Result<Vec<String>> {
+        if idx >= self.header.class_defs_size {
+            return Err(DedexError::BoundsExceeded {
+                context: "DEX class_defs",
+                offset: idx as usize,
+                needed: 32,
+            });
+        }
+        let off = self.header.class_defs_off as usize + (idx as usize) * 32;
+        let annotations_off = read_u32(self.data, off + 20)? as usize;
+        if annotations_off == 0 || annotations_off + 16 > self.data.len() {
+            return Ok(Vec::new());
+        }
+        let class_ann_set_off = read_u32(self.data, annotations_off)? as usize;
+        if class_ann_set_off == 0 || class_ann_set_off + 4 > self.data.len() {
+            return Ok(Vec::new());
+        }
+        let size = read_u32(self.data, class_ann_set_off)? as usize;
+        let mut out = Vec::new();
+        for i in 0..size.min(256) {
+            let item_ptr_off = class_ann_set_off + 4 + i * 4;
+            if item_ptr_off + 4 > self.data.len() {
+                break;
+            }
+            let ann_item_off = read_u32(self.data, item_ptr_off)? as usize;
+            if ann_item_off + 1 < self.data.len() {
+                let mut cur = ann_item_off + 1; // skip visibility byte
+                if let Ok(type_idx) = read_uleb128(self.data, &mut cur) {
+                    if let Ok(desc) = self.type_desc(type_idx) {
+                        out.push(desc);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Reads `class_defs[idx]` into a `ClassOutline`.
     pub fn class_outline(&self, idx: u32) -> Result<ClassOutline> {
         if idx >= self.header.class_defs_size {

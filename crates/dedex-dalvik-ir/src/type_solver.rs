@@ -42,9 +42,21 @@ pub fn solve_types(ssa: &SsaMethod) -> TypeSolveResult {
                         }),
                         SsaRhs::FilledNewArray { ty, .. } => Some(ty.clone()),
                         SsaRhs::Param { ty, .. } => Some(ty.clone()),
-                        SsaRhs::Phi(incoming) => incoming
-                            .iter()
-                            .find_map(|(_, id)| res.types.get(id).cloned()),
+                        SsaRhs::Phi(incoming) => {
+                            let mut unified: Option<String> = None;
+                            for (_, id) in incoming {
+                                if let Some(t) = res.types.get(id) {
+                                    unified = Some(match unified {
+                                        None => t.clone(),
+                                        Some(cur) if cur == *t => cur,
+                                        Some(cur) if stubs.is_subtype_of(t, &cur) => cur,
+                                        Some(cur) if stubs.is_subtype_of(&cur, t) => t.clone(),
+                                        Some(_) => "Ljava/lang/Object;".to_string(),
+                                    });
+                                }
+                            }
+                            unified
+                        }
                         SsaRhs::ArrayGet { arr, .. } => res
                             .types
                             .get(arr)
@@ -114,6 +126,56 @@ pub fn solve_types(ssa: &SsaMethod) -> TypeSolveResult {
                             changed = true;
                         }
                     }
+                }
+                // Backward / use-site constraints
+                match &stmt.kind {
+                    SsaStmtKind::InvokeVoid {
+                        kind, owner, args, ..
+                    }
+                    | SsaStmtKind::Assign {
+                        rhs:
+                            SsaRhs::Invoke {
+                                kind, owner, args, ..
+                            },
+                        ..
+                    } => {
+                        if !matches!(
+                            kind,
+                            crate::decoder::InvokeKind::Static
+                                | crate::decoder::InvokeKind::Polymorphic
+                        ) {
+                            if let Some(&recv) = args.first() {
+                                if let std::collections::hash_map::Entry::Vacant(e) =
+                                    res.types.entry(recv)
+                                {
+                                    e.insert(owner.clone());
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                    SsaStmtKind::FieldPut {
+                        obj,
+                        owner,
+                        ty,
+                        val,
+                        ..
+                    } => {
+                        if let Some(o) = obj {
+                            if let std::collections::hash_map::Entry::Vacant(e) =
+                                res.types.entry(*o)
+                            {
+                                e.insert(owner.clone());
+                                changed = true;
+                            }
+                        }
+                        if let std::collections::hash_map::Entry::Vacant(e) = res.types.entry(*val)
+                        {
+                            e.insert(ty.clone());
+                            changed = true;
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
