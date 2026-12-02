@@ -1663,6 +1663,31 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
         }
     }
 
+    fn run_billing_audit_now(&mut self) {
+        if self.loaded_dex_buffers.is_empty() && self.manifest.is_none() {
+            self.status_msg = "Open an APK or DEX first to run Billing & License Audit.".into();
+            return;
+        }
+        let budget = self.current_budget();
+        let parsed_dex: Vec<DexFile<'_>> = self
+            .loaded_dex_buffers
+            .iter()
+            .filter_map(|b| DexFile::parse(b).ok())
+            .collect();
+        let dex_refs: Vec<&DexFile<'_>> = parsed_dex.iter().collect();
+        self.billing_report =
+            analyze_billing_and_entitlements(self.manifest.as_ref(), &dex_refs, &budget);
+        self.show_right_panel = true;
+        self.right_minimized = false;
+        self.right_tab = RightTab::SecurityAudit;
+        self.status_msg = format!(
+            "Billing Audit: {} SDK(s), {} entitlement symbols, {} finding(s)",
+            self.billing_report.billing_sdks_detected.len(),
+            self.billing_report.entitlement_symbols.len(),
+            self.billing_report.security_findings.len()
+        );
+    }
+
     fn export_security_report(&mut self) {
         let out_dir = Path::new("dedex_out");
         let _ = std::fs::create_dir_all(out_dir);
@@ -2577,6 +2602,13 @@ impl eframe::App for DedexApp {
                 });
 
                 ui.menu_button("🛠 Tools", |ui| {
+                    if ui
+                        .button("💳 Billing, License & Entitlement Audit")
+                        .clicked()
+                    {
+                        self.run_billing_audit_now();
+                        ui.close_menu();
+                    }
                     if ui.button("🛡 Run Security Audit Playbook").clicked() {
                         self.show_right_panel = true;
                         self.right_tab = RightTab::SecurityAudit;
@@ -2719,6 +2751,16 @@ impl eframe::App for DedexApp {
                 if self.focus_search_next {
                     search_resp.request_focus();
                     self.focus_search_next = false;
+                }
+                ui.separator();
+                if ui
+                    .button("💳 Billing Audit")
+                    .on_hover_text(
+                        "One-click Subscription, Billing, License & Entitlement Analyzer",
+                    )
+                    .clicked()
+                {
+                    self.run_billing_audit_now();
                 }
                 if ui.button("🧪 Reverify (F5)").clicked() {
                     self.reverify_selected_method();
