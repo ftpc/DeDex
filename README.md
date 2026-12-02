@@ -1,4 +1,4 @@
-<h1><img src="images/icon.gif" alt="DeDex Icon" width="56" align="absmiddle" />DeDex — Pure-Rust, Zero-Config, Self-Healing Android Decompiler</h1>
+<h1><img src="images/icon.gif" alt="DeDex Icon" height="32" align="absmiddle" /> DeDex — Pure-Rust, Zero-Config, Self-Healing Android Decompiler</h1>
 
 <p align="center">
   <img src="https://img.shields.io/badge/RELEASE-V0.1.0-brightgreen?style=for-the-badge" alt="Release v0.1.0" />
