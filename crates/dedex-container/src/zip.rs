@@ -169,11 +169,13 @@ impl<'a> LenientZip<'a> {
             .collect()
     }
 
-    /// Lists all native `.so` libraries under `lib/`.
+    /// Lists all native `.so` libraries under `lib/` (including AAB `*/lib/`).
     pub fn native_lib_entries(&self) -> Vec<&ZipEntry> {
         self.entries
             .iter()
-            .filter(|e| e.name.starts_with("lib/") && e.name.ends_with(".so"))
+            .filter(|e| {
+                e.name.ends_with(".so") && (e.name.starts_with("lib/") || e.name.contains("/lib/"))
+            })
             .collect()
     }
 

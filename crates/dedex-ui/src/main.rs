@@ -28,7 +28,7 @@ use dedex_dalvik_ir::{
 };
 use dedex_dex::{extract_embedded_dex_slices, DexFile, ProguardMapping};
 use dedex_hybrid::{inspect_hybrid_apk, HybridReport};
-use dedex_jni::{resolve_jni_xrefs, JniXref};
+use dedex_jni::{resolve_jni_xrefs, JniBindingKind, JniXref};
 use dedex_learn::FailureCorpus;
 use dedex_native::{
     decompile_native_symbol, emit_cmake_jni_project, sanitize_c_identifier, ElfFile,
@@ -96,6 +96,14 @@ enum RightTab {
     ManifestAndHybrid,
     SecurityAudit,
     Reverification,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JniFilter {
+    All,
+    Resolved,
+    Dynamic,
+    Unresolved,
 }
 
 /// Content of an open center editor tab.
@@ -527,6 +535,7 @@ pub struct DedexApp {
     findings: Vec<AuditFinding>,
     billing_report: BillingEntitlementReport,
     jni_xrefs: Vec<JniXref>,
+    jni_filter: JniFilter,
     classes: Vec<String>,
     archive_files: Vec<String>,
     project_tree: FileTreeNode,
@@ -601,6 +610,7 @@ impl Default for DedexApp {
             findings: Vec::new(),
             billing_report: BillingEntitlementReport::default(),
             jni_xrefs: Vec::new(),
+            jni_filter: JniFilter::All,
             classes: Vec::new(),
             archive_files: Vec::new(),
             project_tree: FileTreeNode::default(),
@@ -2320,19 +2330,120 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
                 }
             }
             RightTab::JniXrefs => {
-                let mut jump_target: Option<String> = None;
+                let mut resolved_cnt = 0usize;
+                let mut dynamic_cnt = 0usize;
+                let mut unresolved_cnt = 0usize;
                 for x in &self.jni_xrefs {
-                    if ui
-                        .link(format!(
-                            "{}::{} -> {:?}",
-                            x.java_class, x.method_name, x.binding_kind
-                        ))
-                        .clicked()
-                    {
-                        jump_target = Some(x.java_class.clone());
+                    match x.binding_kind {
+                        JniBindingKind::StaticExport
+                        | JniBindingKind::StaticOverloadedExport => resolved_cnt += 1,
+                        JniBindingKind::DynamicRegisterNatives => dynamic_cnt += 1,
+                        JniBindingKind::Unresolved => unresolved_cnt += 1,
+                    }
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(format!(
+                        "JNI Bindings ({}) —",
+                        self.jni_xrefs.len()
+                    ));
+                    ui.colored_label(
+                        egui::Color32::from_rgb(80, 200, 120),
+                        format!("Static: {resolved_cnt}"),
+                    );
+                    ui.colored_label(
+                        egui::Color32::from_rgb(235, 185, 65),
+                        format!("Dynamic: {dynamic_cnt}"),
+                    );
+                    ui.colored_label(
+                        egui::Color32::GRAY,
+                        format!("Unresolved: {unresolved_cnt}"),
+                    );
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(&mut self.jni_filter, JniFilter::All, "All");
+                    ui.selectable_value(
+                        &mut self.jni_filter,
+                        JniFilter::Resolved,
+                        format!("Static ({resolved_cnt})"),
+                    );
+                    ui.selectable_value(
+                        &mut self.jni_filter,
+                        JniFilter::Dynamic,
+                        format!("Dynamic ({dynamic_cnt})"),
+                    );
+                    ui.selectable_value(
+                        &mut self.jni_filter,
+                        JniFilter::Unresolved,
+                        format!("Unresolved ({unresolved_cnt})"),
+                    );
+                });
+                ui.separator();
+
+                let mut jump_target: Option<String> = None;
+                let mut shown = 0usize;
+                for x in &self.jni_xrefs {
+                    let matches = match self.jni_filter {
+                        JniFilter::All => true,
+                        JniFilter::Resolved => matches!(
+                            x.binding_kind,
+                            JniBindingKind::StaticExport | JniBindingKind::StaticOverloadedExport
+                        ),
+                        JniFilter::Dynamic => {
+                            matches!(x.binding_kind, JniBindingKind::DynamicRegisterNatives)
+                        }
+                        JniFilter::Unresolved => {
+                            matches!(x.binding_kind, JniBindingKind::Unresolved)
+                        }
+                    };
+                    if !matches {
+                        continue;
+                    }
+                    shown += 1;
+
+                    let pretty_class = x
+                        .java_class
+                        .trim_start_matches('L')
+                        .trim_end_matches(';')
+                        .replace('/', ".");
+                    let (badge, badge_color) = match x.binding_kind {
+                        JniBindingKind::StaticExport => {
+                            ("[Static]", egui::Color32::from_rgb(80, 200, 120))
+                        }
+                        JniBindingKind::StaticOverloadedExport => {
+                            ("[Overloaded]", egui::Color32::from_rgb(80, 200, 120))
+                        }
+                        JniBindingKind::DynamicRegisterNatives => {
+                            ("[Dynamic]", egui::Color32::from_rgb(235, 185, 65))
+                        }
+                        JniBindingKind::Unresolved => ("[Unresolved]", egui::Color32::GRAY),
+                    };
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(badge_color, badge);
+                        if ui
+                            .link(format!("{pretty_class}::{}", x.method_name))
+                            .clicked()
+                        {
+                            jump_target = Some(x.java_class.clone());
+                        }
+                    });
+                    if let Some(lib) = &x.matched_lib {
+                        let addr_str = x
+                            .matched_addr
+                            .map(|a| format!(" @ 0x{a:x}"))
+                            .unwrap_or_default();
+                        let sym_str = x
+                            .matched_symbol
+                            .as_deref()
+                            .map(|s| format!(" ({s})"))
+                            .unwrap_or_default();
+                        ui.small(format!("Native: {lib}{addr_str}{sym_str}"));
                     }
                     ui.monospace(&x.c_signature);
                     ui.separator();
+                }
+                if shown == 0 {
+                    ui.label("No JNI bindings match the selected filter.");
                 }
                 if let Some(cls_desc) = jump_target {
                     self.select_class(&cls_desc);
@@ -2383,15 +2494,46 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
                 ui.separator();
                 if let Some(sig) = &self.signatures {
                     ui.strong("APK Signatures:");
-                    ui.label(format!(
-                        "v1: {} | v2: {} | v3: {} | v3.1: {} | v4: {} | Certs: {}",
-                        sig.has_v1,
-                        sig.has_v2,
-                        sig.has_v3,
-                        sig.has_v3_1,
-                        sig.has_v4,
-                        sig.certificates.len()
-                    ));
+                    let schemes = [
+                        ("v1", sig.has_v1),
+                        ("v2", sig.has_v2),
+                        ("v3", sig.has_v3),
+                        ("v3.1", sig.has_v3_1),
+                        ("v4", sig.has_v4),
+                        ("SourceStamp", sig.has_source_stamp),
+                    ];
+                    let active_schemes: Vec<&str> = schemes
+                        .iter()
+                        .filter_map(|(name, active)| if *active { Some(*name) } else { None })
+                        .collect();
+                    ui.horizontal_wrapped(|ui| {
+                        if active_schemes.is_empty() {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(235, 185, 65),
+                                "No signature schemes detected",
+                            );
+                        } else {
+                            for name in &active_schemes {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(80, 200, 120),
+                                    format!("✓ {name}"),
+                                );
+                            }
+                        }
+                        ui.weak(format!("({} cert(s))", sig.certificates.len()));
+                    });
+                    for (idx, cert) in sig.certificates.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.strong(format!("Cert #{}:", idx + 1));
+                            if ui.small_button("Copy SHA-256").clicked() {
+                                ui.ctx().copy_text(cert.sha256.clone());
+                                self.status_msg = "Copied certificate SHA-256.".to_string();
+                            }
+                        });
+                        ui.monospace(format!("SHA-256: {}", cert.sha256));
+                        ui.monospace(format!("SHA-1:   {}", cert.sha1));
+                        ui.monospace(format!("MD5:     {}", cert.md5));
+                    }
                     ui.separator();
                 }
                 if let Some(mf) = &self.manifest {
