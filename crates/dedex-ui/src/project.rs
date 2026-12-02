@@ -55,51 +55,79 @@ pub struct WholeDecompileStats {
     pub native_libs_written: usize,
 }
 
-fn export_dex_classes(
+fn export_dex_classes<F>(
     java_dir: &Path,
     smali_dir: Option<&Path>,
     dex_buffers: &[Vec<u8>],
     max_classes_per_dex: u32,
     budget: &BudgetConfig,
-) -> std::io::Result<(usize, usize)> {
+    mut on_progress: F,
+) -> std::io::Result<(usize, usize)>
+where
+    F: FnMut(f32, String),
+{
     let mut classes_written = 0usize;
     let mut smali_written = 0usize;
-    for raw in dex_buffers {
-        if let Ok(dex) = DexFile::parse(raw) {
-            for i in 0..dex.class_count().min(max_classes_per_dex) {
-                if let Ok(outline) = dex.class_outline(i) {
-                    let mut cls = decompile_class(&dex, &outline, budget);
-                    cls.methods = cls
-                        .methods
-                        .into_iter()
-                        .map(|m| verify_and_heal_method(m, None))
-                        .collect();
-                    let java_src = emit_recompilable_java_unit(&dex, &outline, &cls);
-                    let rel = cls.java_name.replace('.', "/").replace('$', "_");
-                    if let Ok(dest) = sanitize_export_path(java_dir, &format!("{rel}.java")) {
-                        if let Some(p) = dest.parent() {
-                            fs::create_dir_all(p)?;
-                        }
-                        fs::write(dest, java_src)?;
-                        classes_written += 1;
+    let parsed: Vec<DexFile<'_>> = dex_buffers
+        .iter()
+        .filter_map(|raw| DexFile::parse(raw).ok())
+        .collect();
+    let total_classes: usize = parsed
+        .iter()
+        .map(|d| d.class_count().min(max_classes_per_dex) as usize)
+        .sum();
+    let mut processed = 0usize;
+
+    for (dex_idx, dex) in parsed.iter().enumerate() {
+        let count = dex.class_count().min(max_classes_per_dex);
+        for i in 0..count {
+            processed += 1;
+            if processed == 1 || processed.is_multiple_of(150) || processed == total_classes {
+                let frac = if total_classes == 0 {
+                    0.8
+                } else {
+                    0.05 + 0.75 * (processed as f32 / total_classes as f32)
+                };
+                on_progress(
+                    frac,
+                    format!(
+                        "Decompiling DEX {}/{} ({processed}/{total_classes} classes)...",
+                        dex_idx + 1,
+                        parsed.len()
+                    ),
+                );
+            }
+            if let Ok(outline) = dex.class_outline(i) {
+                let mut cls = decompile_class(dex, &outline, budget);
+                cls.methods = cls
+                    .methods
+                    .into_iter()
+                    .map(|m| verify_and_heal_method(m, None))
+                    .collect();
+                let java_src = emit_recompilable_java_unit(dex, &outline, &cls);
+                let rel = cls.java_name.replace('.', "/").replace('$', "_");
+                if let Ok(dest) = sanitize_export_path(java_dir, &format!("{rel}.java")) {
+                    if let Some(p) = dest.parent() {
+                        fs::create_dir_all(p)?;
                     }
-                    if let Some(s_dir) = smali_dir {
-                        let mut smali_all = String::new();
-                        for m in &cls.methods {
-                            if !m.data.smali.is_empty() {
-                                smali_all.push_str(&m.data.smali);
-                                smali_all.push('\n');
-                            }
+                    fs::write(dest, java_src)?;
+                    classes_written += 1;
+                }
+                if let Some(s_dir) = smali_dir {
+                    let mut smali_all = String::new();
+                    for m in &cls.methods {
+                        if !m.data.smali.is_empty() {
+                            smali_all.push_str(&m.data.smali);
+                            smali_all.push('\n');
                         }
-                        if !smali_all.is_empty() {
-                            if let Ok(s_dest) = sanitize_export_path(s_dir, &format!("{rel}.smali"))
-                            {
-                                if let Some(p) = s_dest.parent() {
-                                    fs::create_dir_all(p)?;
-                                }
-                                fs::write(s_dest, smali_all)?;
-                                smali_written += 1;
+                    }
+                    if !smali_all.is_empty() {
+                        if let Ok(s_dest) = sanitize_export_path(s_dir, &format!("{rel}.smali")) {
+                            if let Some(p) = s_dest.parent() {
+                                fs::create_dir_all(p)?;
                             }
+                            fs::write(s_dest, smali_all)?;
+                            smali_written += 1;
                         }
                     }
                 }
@@ -172,7 +200,7 @@ fn export_native_cpp_tree(
 
 /// Decompiles all loaded DEX classes, Smali units, native `.so` C99/CMake files, manifest, and hybrid report.
 #[allow(clippy::too_many_arguments)]
-pub fn decompile_whole_package(
+pub fn decompile_whole_package_with_progress<F>(
     out_root: &Path,
     manifest: Option<&ManifestSummary>,
     hybrid: &HybridReport,
@@ -180,16 +208,31 @@ pub fn decompile_whole_package(
     lib_buffers: &[(String, Vec<u8>)],
     jni_xrefs: &[JniXref],
     budget: &BudgetConfig,
-) -> std::io::Result<WholeDecompileStats> {
+    mut on_progress: F,
+) -> std::io::Result<WholeDecompileStats>
+where
+    F: FnMut(f32, String),
+{
     let java_dir = out_root.join("java");
     let smali_dir = out_root.join("smali");
     let native_dir = out_root.join("native");
     fs::create_dir_all(&java_dir)?;
 
-    let (classes_written, smali_written) =
-        export_dex_classes(&java_dir, Some(&smali_dir), dex_buffers, 10_000, budget)?;
+    let (classes_written, smali_written) = export_dex_classes(
+        &java_dir,
+        Some(&smali_dir),
+        dex_buffers,
+        10_000,
+        budget,
+        &mut on_progress,
+    )?;
+    on_progress(
+        0.85,
+        format!("Decompiling {} native .so libraries...", lib_buffers.len()),
+    );
     let native_libs_written = export_native_cpp_tree(&native_dir, lib_buffers, jni_xrefs, budget)?;
 
+    on_progress(0.95, "Writing manifest and hybrid report...".to_string());
     if let Some(mf) = manifest {
         if !mf.xml_text.is_empty() {
             fs::write(out_root.join("AndroidManifest.xml"), &mf.xml_text)?;
@@ -203,6 +246,29 @@ pub fn decompile_whole_package(
         smali_written,
         native_libs_written,
     })
+}
+
+/// Decompiles all loaded DEX classes, Smali units, native `.so` C99/CMake files, manifest, and hybrid report.
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn decompile_whole_package(
+    out_root: &Path,
+    manifest: Option<&ManifestSummary>,
+    hybrid: &HybridReport,
+    dex_buffers: &[Vec<u8>],
+    lib_buffers: &[(String, Vec<u8>)],
+    jni_xrefs: &[JniXref],
+    budget: &BudgetConfig,
+) -> std::io::Result<WholeDecompileStats> {
+    decompile_whole_package_with_progress(
+        out_root,
+        manifest,
+        hybrid,
+        dex_buffers,
+        lib_buffers,
+        jni_xrefs,
+        budget,
+        |_, _| {},
+    )
 }
 
 /// Exports a buildable Android Studio / Gradle project layout from loaded DEX and `.so` buffers.
@@ -231,7 +297,7 @@ pub fn export_gradle_project(
         "rootProject.name = \"DeDexExport\"\ninclude(\":app\")\n",
     )?;
 
-    let (exported, _) = export_dex_classes(&java_dir, None, dex_buffers, 200, budget)?;
+    let (exported, _) = export_dex_classes(&java_dir, None, dex_buffers, 200, budget, |_, _| {})?;
     let cpp_dir = main_dir.join("cpp");
     let native_cnt = export_native_cpp_tree(&cpp_dir, lib_buffers, jni_xrefs, budget)?;
     let has_native_cmake = native_cnt > 0;
