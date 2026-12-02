@@ -1487,6 +1487,10 @@ impl eframe::App for DedexApp {
                         }
                         ui.close_menu();
                     }
+                    if ui.button("⚙ Decompile All (Whole Package)").clicked() {
+                        self.decompile_whole_loaded_package();
+                        ui.close_menu();
+                    }
                     ui.separator();
                     ui.menu_button("📥 Import", |ui| {
                         if ui.button("📦 DeDex Project (.dedex.json)").clicked() {
@@ -1752,19 +1756,6 @@ impl eframe::App for DedexApp {
                     ui.image((tex.id(), egui::vec2(20.0, 20.0)));
                 }
                 ui.strong("DeDex");
-                if ui.button("📂 Open").clicked() {
-                    if let Some(picked) = pick_android_file_windows() {
-                        self.path_input = picked;
-                        self.open_target();
-                    }
-                }
-                if ui
-                    .button("⚙ Decompile All")
-                    .on_hover_text("Decompile the entire APK/AAB/DEX/.so into dedex_out/")
-                    .clicked()
-                {
-                    self.decompile_whole_loaded_package();
-                }
                 let file_label = if self.path_input.trim().is_empty() {
                     "No file selected".to_string()
                 } else {
