@@ -1,12 +1,12 @@
-# DeDex — Pure-Rust, Zero-Config, Self-Healing Android Decompiler
+<h1><img src="images/icon.gif" alt="DeDex Icon" height="32" align="absmiddle" /> DeDex — Pure-Rust, Zero-Config, Self-Healing Android Decompiler</h1>
 
 <p align="center">
   <img src="https://img.shields.io/badge/RELEASE-V0.1.0-brightgreen?style=for-the-badge" alt="Release v0.1.0" />
   <img src="https://img.shields.io/badge/CRATES-14%20IMPLEMENTED-blue?style=for-the-badge" alt="14 Crates" />
-  <img src="https://img.shields.io/badge/CLI%20COMMANDS-12%20COMMANDS-orange?style=for-the-badge" alt="12 CLI Commands" />
-  <img src="https://img.shields.io/badge/MCP%20TOOLS-8%20TOOLS-purple?style=for-the-badge" alt="8 MCP Tools" />
+  <img src="https://img.shields.io/badge/CLI%20COMMANDS-13%20COMMANDS-orange?style=for-the-badge" alt="13 CLI Commands" />
+  <img src="https://img.shields.io/badge/MCP%20TOOLS-9%20TOOLS-purple?style=for-the-badge" alt="9 MCP Tools" />
   <br />
-  <img src="https://img.shields.io/badge/TESTS-27%20PASSING%20100%25-brightgreen?style=for-the-badge" alt="27 Tests Passing" />
+  <img src="https://img.shields.io/badge/TESTS-29%20PASSING%20100%25-brightgreen?style=for-the-badge" alt="29 Tests Passing" />
   <img src="https://img.shields.io/badge/CLIPPY-0%20WARNINGS-brightgreen?style=for-the-badge" alt="0 Warnings" />
   <img src="https://img.shields.io/badge/LICENSE-APACHE--2.0%20%2F%20MIT-blueviolet?style=for-the-badge" alt="License Apache-2.0 / MIT" />
 </p>
@@ -34,7 +34,7 @@
 </p>
 
 <p align="center">
-  <img src="images/DeDex_Android_Decompiler.png" alt="DeDex Android Decompiler" width="760" />
+  <img src="images/DeDex_Android_Reverse_Engineering_01.png" alt="DeDex Android Reverse Engineering" width="760" />
 </p>
 
 ## Overview
@@ -47,9 +47,9 @@
 
 - **All-in-One Android Format & OS Coverage (API 1 – API 35+):**
   - **Containers:** `.apk`, `.aab` (Protobuf `AndroidManifest.xml`), `.xapk`, `.apks` / `.apkm`, `.apex`.
-  - **Signatures & Resources:** APK Signature Schemes v1, v2, v3, v3.1, Source Stamp, v4 (`.idsig`), binary `AXML`, and `resources.arsc` (standard, sparse, and `OFFSET16` compact tables).
+  - **Signatures & Resources:** APK Signature Schemes v1, v2, v3, v3.1, Source Stamp, v4 (`.idsig`) with full `SHA-256` / `SHA-1` / `MD5` certificate fingerprints, binary `AXML`, and `resources.arsc` (standard, sparse, and `OFFSET16` compact tables).
   - **Dalvik / ART / Kotlin:** Zero-copy `memmap2` DEX (`035`–`041`), Compact DEX (`cdex001`), `.vdex`, `.odex`, `.oat`, `@kotlin.Metadata` protobuf wire decoding, Kotlin `suspend` / `data class` / synthetic lambda detection, and ProGuard/R8 `mapping.txt` retracing.
-  - **Native `.so` & Cross-Layer JNI:** Pure-Rust ELF32/ELF64 parser (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`, `riscv64`), **Two-Mode Native Pipeline** (`AutoCascade` Deep ISA → Fast fallback, `Deep`, `Fast`) for NIR → HIR → C pseudocode lifting, automated `Java_*` / `RegisterNatives` / `JNIEnv` cross-layer signature propagation, and **C99 / Android NDK `CMakeLists.txt` + `jni_stubs.h` export**.
+  - **Native `.so` & Cross-Layer JNI:** Pure-Rust ELF32/ELF64 parser (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`, `riscv64`), **Two-Mode Native Pipeline** (`AutoCascade` Deep ISA → Fast fallback, `Deep`, `Fast`) for NIR → HIR → C pseudocode lifting, automated `Java_*` / `RegisterNatives` / `JNIEnv` cross-layer signature propagation, Split APK / `.so` side-loading, and **C99 / Android NDK `CMakeLists.txt` + `jni_stubs.h` export**.
   - **Hybrid Runtimes:** Auto-detection and extraction for **Flutter** (`libapp.so` Dart AOT snapshots), **React Native** (Hermes `.hbc`), **Unity** (`global-metadata.dat`), **Xamarin / .NET** (`ECMA-335` `.dll`), and **WebView** assets.
 - **5-Tier Never-Fail Cascade & DREAM-Style Structuring:**
   - Per-method panic (`catch_unwind`) and instruction/CFG budget isolation guarantees **100% method completion** across Tier 1 (Structured Java/Kotlin: `if/else`, `while`, `do-while`, `switch`, `try/catch`) through Tier 5 (Annotated Smali + `.dot` CFG).
@@ -57,11 +57,12 @@
   - Emits standalone recompilable `.java` compilation units and verifies behavioral equivalence by differentially executing **original Dalvik bytecode** (`DalvikMicroEmulator`) against **lifted SSA IR** (`SsaInterpreter`), with optional `javac` round-trip compilation checks.
 - **Self-Evolving Failure Corpus (`dedex-learn`):**
   - Fingerprints Tier 2–5 fallbacks without user PII, synthesizes deterministic IR rewrite rules, and gates rule promotion on **zero corpus regressions**.
-- **Security Audit & Fast Search:**
+- **Security, Billing & Entitlement Audit & Fast Search:**
   - Built-in OWASP MASVS / MITRE Mobile / native `.rodata` CVE & secret scanner (`dedex agent`).
+  - **Subscription, Billing, License & Entitlement Auditor** (`dedex billing-audit` / `dedex_analyze_billing`) with controlled sandboxed micro-emulation (`seed=0` / `seed=1`).
   - Embedded inverted trigram + fuzzy `SymbolIndex` (`dedex search`) for sub-millisecond class/method lookup.
 - **Desktop IDE (`dedex-ui`):**
-  - Non-blocking background APK/DEX/ELF loading, multi-tab Java/Kotlin editor with **VS Code Dark+ / Light+ syntax highlighting**, **Project Explorer**, **Class & DEX String Search**, **Visual CFG Graph + Smali**, **Clickable JNI Xrefs**, **Interactive Micro-Emulator (`F6`)**, **Inspector** (`Smali/CFG`, `JNI Xrefs`, `Manifest & Hybrid`, `Security`, `Reverify`), **Plugin Marketplace** (`JD-GUI`, `Apktool`, `JADX`, `ADB`, `Uber APK Signer`) with top-bar decompiler selector, **Android ADB & Gradle Build** menu, **Native Windows File Explorer** picker, **Drag & Drop**, **DeDex/Gradle Project Import & Export**, and a **Multi-Tab Terminal** (`DeDex CLI`, `CMD`, `PowerShell`, `ADB`).
+  - Asynchronous O(1) class & `.so` decompilation with live **bottom-right status progress bar**, multi-tab **VS Code Dark+ / Light+ editor** (line numbers, `Ctrl+F` find, word wrap, edit mode) supporting Java/Kotlin, Smali, C, `.csv` (interactive table + raw view), `.html`, `.xml`, `.json`, `.class`, and `.txt`/log files, **One-Click Analyzer**, **Project Explorer**, **Class & DEX String Search**, **Visual CFG Graph + Smali**, **Filterable JNI Xrefs + Split APK `.so` Loader**, **Interactive Micro-Emulator (`F6`)**, **Inspector** (`Smali/CFG`, `JNI Xrefs`, `Manifest & Signatures`, `Security & Billing`, `Reverify`), **Plugin Marketplace** (`JD-GUI`, `Apktool`, `JADX`, `ADB`, `Uber APK Signer`) with top-bar decompiler selector, **Android ADB & Gradle Build** menu, **Native Windows File Explorer** picker, **Drag & Drop**, **DeDex/Gradle Project Import & Export**, and a **Multi-Tab Terminal** (`DeDex CLI`, `CMD`, `PowerShell`, `ADB`).
 
 ---
 
@@ -69,8 +70,8 @@
 
 | Surface | Commands / Tools |
 | :--- | :--- |
-| **CLI (`dedex.exe`)** | `info`, `decomp`, `search`, `native`, `jni-xrefs`, `hybrid`, `arsc`, `verify`, `reverify`, `learn`, `agent`, `mcp` |
-| **MCP (`dedex mcp`)** | `dedex_inspect_package`, `dedex_search_classes`, `dedex_decompile_class`, `dedex_decompile_method`, `dedex_jni_xrefs`, `dedex_decompile_native`, `dedex_emulate_decrypt`, `dedex_verify_method` |
+| **CLI (`dedex.exe`)** | `info`, `decomp`, `search`, `native`, `jni-xrefs`, `hybrid`, `arsc`, `billing-audit`, `verify`, `reverify`, `learn`, `agent`, `mcp` |
+| **MCP (`dedex mcp`)** | `dedex_inspect_package`, `dedex_search_classes`, `dedex_decompile_class`, `dedex_decompile_method`, `dedex_jni_xrefs`, `dedex_decompile_native`, `dedex_emulate_decrypt`, `dedex_verify_method`, `dedex_analyze_billing` |
 
 ## Desktop IDE
 
@@ -118,8 +119,9 @@ cargo test --workspace
 # Differential behavioral reverification (+ optional javac round-trip)
 .\target\release\dedex.exe reverify app.apk --compiler-roundtrip --json
 
-# Autonomous security & decompilation triage
+# Autonomous security, billing/entitlement audit & decompilation triage
 .\target\release\dedex.exe agent app.apk --json
+.\target\release\dedex.exe billing-audit app.apk --json
 
 # Start stdio JSON-RPC 2.0 MCP Server
 .\target\release\dedex.exe mcp

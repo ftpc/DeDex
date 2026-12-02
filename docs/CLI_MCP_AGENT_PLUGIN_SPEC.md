@@ -24,6 +24,7 @@ dedex jni-xrefs app.apk --json
 dedex verify app.apk --class com.example.Crypto
 dedex reverify app.apk --compiler-roundtrip --json
 dedex agent app.apk --json
+dedex billing-audit app.apk --json
 dedex learn status
 dedex learn evolve --apply
 dedex mcp
@@ -46,6 +47,7 @@ Runs over `stdio` for AI coding assistants and **RAA**. All 8 tools advertise JS
 | `dedex_decompile_native` | Two-Mode (`auto`/`deep`/`fast`) NIR → HIR C pseudocode for a `.so` function |
 | `dedex_emulate_decrypt` | Safely micro-emulate a string-decryption or unpacking routine |
 | `dedex_verify_method` | Run 3-stage self-healing & differential check on a method |
+| `dedex_analyze_billing` | Analyze subscription, billing, license verification & entitlement mechanisms with controlled sandbox testing |
 
 ---
 

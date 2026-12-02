@@ -1,8 +1,14 @@
 //! Autonomous Android reverse-engineering & self-healing agent orchestrator.
 #![forbid(unsafe_code)]
 
+pub mod billing_audit;
 pub mod cve_scan;
 pub mod playbook;
+
+pub use billing_audit::{
+    analyze_billing_and_entitlements, BillingEntitlementReport, ControlledTestResult,
+    EntitlementCategory, EntitlementSymbol,
+};
 
 use std::path::Path;
 
@@ -147,5 +153,24 @@ mod tests {
 
         let cve = cve_scan::scan_rodata_advisories("libcrypto.so", b"OpenSSL 1.0.2u");
         assert_eq!(cve.len(), 1);
+    }
+
+    #[test]
+    fn test_billing_and_entitlement_analysis() {
+        let mut mf = ManifestSummary {
+            package_name: "com.test.billing".to_string(),
+            ..Default::default()
+        };
+        mf.permissions
+            .push("com.android.vending.BILLING".to_string());
+        mf.permissions
+            .push("com.android.vending.CHECK_LICENSE".to_string());
+        let report = analyze_billing_and_entitlements(Some(&mf), &[], &BudgetConfig::default());
+        assert!(report.has_billing_permission);
+        assert!(report.has_check_license_permission);
+        assert!(report
+            .security_findings
+            .iter()
+            .any(|f| f.rule_id == "MASVS-AUTH-BILLING-SERVER"));
     }
 }

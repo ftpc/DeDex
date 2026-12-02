@@ -430,8 +430,8 @@ pub fn pick_android_file_windows() -> Option<String> {
     let script = r#"
 Add-Type -AssemblyName System.Windows.Forms
 $dlg = New-Object System.Windows.Forms.OpenFileDialog
-$dlg.Title = "Open Android Package or Binary"
-$dlg.Filter = "Android Files (*.apk;*.aab;*.xapk;*.apks;*.apex;*.dex;*.cdex;*.vdex;*.oat;*.so;*.dedex.json;*.txt)|*.apk;*.aab;*.xapk;*.apks;*.apex;*.dex;*.cdex;*.vdex;*.oat;*.so;*.json;*.txt|All Files (*.*)|*.*"
+$dlg.Title = "Open Android Package, Binary, or Code/Text File"
+$dlg.Filter = "Android & Code Files (*.apk;*.aab;*.xapk;*.apks;*.apex;*.dex;*.cdex;*.vdex;*.oat;*.so;*.java;*.class;*.smali;*.xml;*.json;*.csv;*.html;*.txt;*.text)|*.apk;*.aab;*.xapk;*.apks;*.apex;*.dex;*.cdex;*.vdex;*.oat;*.so;*.java;*.class;*.smali;*.xml;*.json;*.csv;*.html;*.htm;*.txt;*.text;*.md;*.log;*.properties|All Files (*.*)|*.*"
 if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     Write-Output $dlg.FileName
 }

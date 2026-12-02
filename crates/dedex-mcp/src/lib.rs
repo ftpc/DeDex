@@ -4,6 +4,7 @@
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 
+use dedex_agent::analyze_billing_and_entitlements;
 use dedex_container::{decode_axml, inspect_signatures, LenientZip};
 use dedex_core::{BudgetConfig, ByteSource};
 use dedex_dalvik_ir::{decode_instructions, decompile_class};
@@ -81,7 +82,8 @@ pub fn tool_definitions() -> Value {
                 },
                 "required": ["path"]
             }},
-            { "name": "dedex_verify_method", "description": "Run 3-stage self-healing & differential verification on a method", "inputSchema": class_schema }
+            { "name": "dedex_verify_method", "description": "Run 3-stage self-healing & differential verification on a method", "inputSchema": class_schema },
+            { "name": "dedex_analyze_billing", "description": "Analyze APK/DEX subscription, billing, license verification & entitlement mechanisms with controlled sandbox testing", "inputSchema": path_schema }
         ]
     })
 }
@@ -323,6 +325,25 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value, String> {
             }
             Err("no matching method with code_item found".to_string())
         }
+        "dedex_analyze_billing" => {
+            let zip = LenientZip::parse(bytes).map_err(|e| e.to_string())?;
+            let manifest = zip
+                .find_entry("AndroidManifest.xml")
+                .and_then(|e| zip.read_entry(e, &budget).ok())
+                .and_then(|raw| decode_axml(&raw).ok());
+            let dex_bufs: Vec<Vec<u8>> = zip
+                .dex_entries()
+                .into_iter()
+                .filter_map(|e| zip.read_entry(e, &budget).ok())
+                .collect();
+            let parsed_dex: Vec<DexFile<'_>> = dex_bufs
+                .iter()
+                .filter_map(|b| DexFile::parse(b).ok())
+                .collect();
+            let dex_refs: Vec<&DexFile<'_>> = parsed_dex.iter().collect();
+            let report = analyze_billing_and_entitlements(manifest.as_ref(), &dex_refs, &budget);
+            Ok(json!(report))
+        }
         _ => Err(format!("unknown tool: {name}")),
     }
 }
@@ -338,6 +359,6 @@ mod tests {
         assert!(init.get("result").is_some());
         let list = handle_request(json!(2), "tools/list", &Value::Null);
         let tools = list["result"]["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 8);
+        assert_eq!(tools.len(), 9);
     }
 }

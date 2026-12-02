@@ -1017,6 +1017,7 @@ dependencies = [
 name = "dedex-mcp"
 version = "0.1.0"
 dependencies = [
+ "dedex-agent",
  "dedex-container",
  "dedex-core",
  "dedex-dalvik-ir",

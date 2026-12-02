@@ -154,6 +154,14 @@ pub enum ActiveDialog {
     About,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct KeystoreConfig {
+    pub path: String,
+    pub alias: String,
+    pub ks_pass: String,
+    pub key_pass: String,
+}
+
 /// Renders the active modal dialog window with native titlebar close & collapsible minimize.
 #[allow(clippy::too_many_arguments)]
 pub fn show_dialog(
@@ -163,6 +171,7 @@ pub fn show_dialog(
     max_blocks: &mut usize,
     dark_mode: &mut bool,
     adb_path: &mut String,
+    keystore: &mut KeystoreConfig,
     active_decompiler: &mut String,
     tool_downloads: &HashMap<String, ToolDownloadState>,
     status_msg: &mut String,
@@ -523,7 +532,23 @@ pub fn show_dialog(
                     ui.strong("Android Debug Bridge (ADB) & Compilation");
                     ui.label("ADB executable path (default: `adb` on PATH):");
                     ui.text_edit_singleline(adb_path);
-                    ui.label("Use the ADB menu to check connected devices, install APKs, capture logcat, or build exported Gradle projects.");
+                    ui.separator();
+                    ui.strong("Uber APK Signer Custom Keystore (Optional)");
+                    ui.small("Leave Keystore Path blank to auto-sign with Uber APK Signer's built-in debug key.");
+                    ui.horizontal(|ui| {
+                        ui.label("Keystore (.jks/.keystore):");
+                        ui.text_edit_singleline(&mut keystore.path);
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Alias:");
+                        ui.text_edit_singleline(&mut keystore.alias);
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Store Pass:");
+                        ui.add(egui::TextEdit::singleline(&mut keystore.ks_pass).password(true));
+                        ui.label("Key Pass:");
+                        ui.add(egui::TextEdit::singleline(&mut keystore.key_pass).password(true));
+                    });
                 }
                 ActiveDialog::About => {
                     ui.horizontal(|ui| {

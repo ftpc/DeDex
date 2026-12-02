@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use dedex_agent::cve_scan::scan_rodata_advisories;
 use dedex_agent::playbook::{run_security_playbook, AuditFinding};
+use dedex_agent::{analyze_billing_and_entitlements, BillingEntitlementReport};
 use dedex_container::{
     decode_aab_manifest_proto, decode_axml, inspect_signatures, LenientZip, ManifestSummary,
     SignatureReport,
@@ -27,7 +28,7 @@ use dedex_dalvik_ir::{
 };
 use dedex_dex::{extract_embedded_dex_slices, DexFile, ProguardMapping};
 use dedex_hybrid::{inspect_hybrid_apk, HybridReport};
-use dedex_jni::{resolve_jni_xrefs, JniXref};
+use dedex_jni::{resolve_jni_xrefs, JniBindingKind, JniXref};
 use dedex_learn::FailureCorpus;
 use dedex_native::{
     decompile_native_symbol, emit_cmake_jni_project, sanitize_c_identifier, ElfFile,
@@ -38,16 +39,16 @@ use dedex_verify::{
     MethodReverifyResult,
 };
 use dialogs::{
-    installed_decompilers, show_dialog, ActiveDialog, MarketplaceAction, MarketplaceTool,
-    ToolDownloadState,
+    installed_decompilers, show_dialog, ActiveDialog, KeystoreConfig, MarketplaceAction,
+    MarketplaceTool, ToolDownloadState,
 };
 use eframe::egui;
 use project::{
-    decompile_whole_package, export_dedex_project, export_gradle_project, import_dedex_project,
-    DedexProject,
+    decompile_whole_package_with_progress, export_dedex_project, export_gradle_project,
+    import_dedex_project, DedexProject,
 };
 use serde::{Deserialize, Serialize};
-use syntax::highlight_code;
+use syntax::{highlight_code, highlight_for_path, SyntaxLanguage};
 use terminal::{
     pick_android_file_windows, spawn_progress_task, spawn_shell_task, ConsolePanelState,
     ProgressMsg, TerminalKind,
@@ -95,6 +96,14 @@ enum RightTab {
     ManifestAndHybrid,
     SecurityAudit,
     Reverification,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JniFilter {
+    All,
+    Resolved,
+    Dynamic,
+    Unresolved,
 }
 
 /// Content of an open center editor tab.
@@ -181,14 +190,222 @@ struct LoadedPackagePayload {
     signatures: Option<SignatureReport>,
     hybrid: HybridReport,
     findings: Vec<AuditFinding>,
+    billing_report: BillingEntitlementReport,
     jni_xrefs: Vec<JniXref>,
     classes: Vec<String>,
+    class_locations: Arc<HashMap<String, (usize, u32)>>,
     archive_files: Vec<String>,
-    loaded_dex_buffers: Vec<Vec<u8>>,
-    loaded_so_buffers: Vec<(String, Vec<u8>)>,
+    loaded_dex_buffers: Arc<Vec<Vec<u8>>>,
+    loaded_so_buffers: Arc<Vec<(String, Vec<u8>)>>,
     loaded_archive_raw: Option<Vec<u8>>,
     symbol_index: SymbolIndex,
     project_tree: FileTreeNode,
+}
+
+fn render_code_viewer(
+    ui: &mut egui::Ui,
+    code: &str,
+    path: &str,
+    dark_mode: bool,
+    line_numbers: bool,
+    word_wrap: bool,
+    find_query: &str,
+) {
+    let scroll = if word_wrap {
+        egui::ScrollArea::vertical()
+    } else {
+        egui::ScrollArea::both()
+    };
+    scroll.show(ui, |ui| {
+        if !find_query.is_empty() {
+            let q = find_query.to_ascii_lowercase();
+            let matching_lines: Vec<usize> = code
+                .lines()
+                .enumerate()
+                .filter_map(|(idx, l)| {
+                    if l.to_ascii_lowercase().contains(&q) {
+                        Some(idx + 1)
+                    } else {
+                        None
+                    }
+                })
+                .take(20)
+                .collect();
+            if !matching_lines.is_empty() {
+                ui.small(format!(
+                    "Matching lines: {}",
+                    matching_lines
+                        .iter()
+                        .map(|n| n.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+        }
+        ui.horizontal_top(|ui| {
+            if line_numbers {
+                let line_count = code.lines().count().max(1);
+                let mut gutter = String::with_capacity(line_count * 5);
+                for n in 1..=line_count {
+                    gutter.push_str(&format!("{n:>4}\n"));
+                }
+                let gutter_col = if dark_mode {
+                    egui::Color32::from_rgb(110, 118, 129)
+                } else {
+                    egui::Color32::from_rgb(120, 128, 138)
+                };
+                ui.label(
+                    egui::RichText::new(gutter)
+                        .font(egui::FontId::monospace(13.0))
+                        .color(gutter_col),
+                );
+                ui.separator();
+            }
+            let mut job = highlight_for_path(code, path, dark_mode);
+            if !word_wrap {
+                job.wrap.max_width = f32::INFINITY;
+            }
+            ui.label(job);
+        });
+    });
+}
+
+fn render_highlighted_editor(
+    ui: &mut egui::Ui,
+    code: &mut String,
+    path: &str,
+    dark_mode: bool,
+    word_wrap: bool,
+) {
+    let path_owned = path.to_string();
+    let mut layouter = |ui: &egui::Ui, text: &str, wrap_width: f32| {
+        let mut job = highlight_for_path(text, &path_owned, dark_mode);
+        job.wrap.max_width = if word_wrap { wrap_width } else { f32::INFINITY };
+        ui.fonts(|f| f.layout_job(job))
+    };
+    let scroll = if word_wrap {
+        egui::ScrollArea::vertical()
+    } else {
+        egui::ScrollArea::both()
+    };
+    scroll.show(ui, |ui| {
+        ui.add_sized(
+            ui.available_size(),
+            egui::TextEdit::multiline(code)
+                .font(egui::TextStyle::Monospace)
+                .code_editor()
+                .layouter(&mut layouter),
+        );
+    });
+}
+
+fn render_csv_table(ui: &mut egui::Ui, csv_text: &str, dark_mode: bool) {
+    let delim = if csv_text.lines().next().is_some_and(|l| l.contains('\t')) {
+        '\t'
+    } else {
+        ','
+    };
+    let header_col = if dark_mode {
+        egui::Color32::from_rgb(156, 220, 254)
+    } else {
+        egui::Color32::from_rgb(4, 81, 165)
+    };
+    egui::ScrollArea::both().show(ui, |ui| {
+        egui::Grid::new("csv_table_grid")
+            .striped(true)
+            .spacing([14.0, 4.0])
+            .show(ui, |ui| {
+                for (r_idx, line) in csv_text.lines().take(500).enumerate() {
+                    let cells = split_csv_row(line, delim);
+                    for cell in cells {
+                        if r_idx == 0 {
+                            ui.label(egui::RichText::new(cell).strong().color(header_col));
+                        } else {
+                            ui.monospace(cell);
+                        }
+                    }
+                    ui.end_row();
+                }
+            });
+    });
+}
+
+fn split_csv_row(line: &str, delim: char) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    for ch in line.chars() {
+        if ch == '"' {
+            in_quotes = !in_quotes;
+        } else if ch == delim && !in_quotes {
+            out.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(ch);
+        }
+    }
+    out.push(cur);
+    out
+}
+
+fn format_java_class_preview(raw: &[u8], path: &str) -> String {
+    if raw.len() < 10 || &raw[0..4] != b"\xca\xfe\xba\xbe" {
+        return format!(
+            "// Not a valid Java .class file: {path} ({} bytes)\n",
+            raw.len()
+        );
+    }
+    let minor = u16::from_be_bytes([raw[4], raw[5]]);
+    let major = u16::from_be_bytes([raw[6], raw[7]]);
+    let cp_count = u16::from_be_bytes([raw[8], raw[9]]);
+    let java_ver = match major {
+        45 => "Java 1.1",
+        49 => "Java 5",
+        50 => "Java 6",
+        51 => "Java 7",
+        52 => "Java 8",
+        55 => "Java 11",
+        61 => "Java 17",
+        65 => "Java 21",
+        _ => "Java bytecode",
+    };
+
+    let mut out = format!(
+        "// Java Classfile: {path}\n// Version: {major}.{minor} ({java_ver}) | Constant Pool Entries: {cp_count}\n// Note: Switch Decompiler to JD-GUI / JADX or inspect constant pool strings below:\n\n"
+    );
+    let mut cur = 10usize;
+    let mut idx = 1u16;
+    while idx < cp_count && cur < raw.len() {
+        let tag = raw[cur];
+        cur += 1;
+        match tag {
+            1 => {
+                if cur + 2 > raw.len() {
+                    break;
+                }
+                let len = u16::from_be_bytes([raw[cur], raw[cur + 1]]) as usize;
+                cur += 2;
+                let end = cur.saturating_add(len).min(raw.len());
+                let s = String::from_utf8_lossy(&raw[cur..end]);
+                if !s.is_empty() {
+                    out.push_str(&format!(
+                        "const #{idx:<4} = Utf8       \"{}\"\n",
+                        s.escape_default()
+                    ));
+                }
+                cur = end;
+            }
+            3 | 4 | 9 | 10 | 11 | 12 | 17 | 18 => cur = cur.saturating_add(4),
+            5 | 6 => {
+                cur = cur.saturating_add(8);
+                idx += 1;
+            }
+            7 | 8 | 16 | 19 | 20 => cur = cur.saturating_add(2),
+            15 => cur = cur.saturating_add(3),
+            _ => break,
+        }
+        idx += 1;
+    }
+    out
 }
 
 fn collect_dir_files(dir: &Path, out: &mut Vec<String>, depth: u8) {
@@ -317,8 +534,11 @@ pub struct DedexApp {
     signatures: Option<SignatureReport>,
     hybrid: HybridReport,
     findings: Vec<AuditFinding>,
+    billing_report: BillingEntitlementReport,
     jni_xrefs: Vec<JniXref>,
+    jni_filter: JniFilter,
     classes: Vec<String>,
+    class_locations: Arc<HashMap<String, (usize, u32)>>,
     archive_files: Vec<String>,
     project_tree: FileTreeNode,
     tree_epoch: u64,
@@ -332,8 +552,8 @@ pub struct DedexApp {
     last_emu_output: Option<(String, String, usize, Vec<String>, bool)>,
     left_tab: LeftTab,
     right_tab: RightTab,
-    loaded_dex_buffers: Vec<Vec<u8>>,
-    loaded_so_buffers: Vec<(String, Vec<u8>)>,
+    loaded_dex_buffers: Arc<Vec<Vec<u8>>>,
+    loaded_so_buffers: Arc<Vec<(String, Vec<u8>)>>,
     loaded_archive_raw: Option<Vec<u8>>,
     show_left_panel: bool,
     left_minimized: bool,
@@ -345,22 +565,34 @@ pub struct DedexApp {
     dark_mode: bool,
     active_dialog: ActiveDialog,
     focus_search_next: bool,
+    show_editor_find: bool,
+    editor_find_query: String,
+    editor_line_numbers: bool,
+    editor_word_wrap: bool,
+    csv_table_mode: bool,
+    editor_edit_mode: bool,
     max_insns: usize,
     max_blocks: usize,
     corpus_count: usize,
     icon_tex: Option<egui::TextureHandle>,
     proguard_map: Option<ProguardMapping>,
     adb_path: String,
+    keystore: KeystoreConfig,
     active_decompiler: String,
     console: ConsolePanelState,
     bg_tx: mpsc::Sender<(String, String)>,
     bg_rx: mpsc::Receiver<(String, String)>,
     bg_pending: usize,
+    active_bg_title: String,
+    status_progress: Option<(f32, String)>,
     prog_tx: mpsc::Sender<ProgressMsg>,
     prog_rx: mpsc::Receiver<ProgressMsg>,
     pkg_tx: mpsc::Sender<Result<LoadedPackagePayload, String>>,
     pkg_rx: mpsc::Receiver<Result<LoadedPackagePayload, String>>,
     pkg_loading: bool,
+    tab_tx: mpsc::Sender<OpenClassTab>,
+    tab_rx: mpsc::Receiver<OpenClassTab>,
+    tab_loading: bool,
     tool_downloads: HashMap<String, ToolDownloadState>,
 }
 
@@ -369,6 +601,7 @@ impl Default for DedexApp {
         let (bg_tx, bg_rx) = mpsc::channel();
         let (prog_tx, prog_rx) = mpsc::channel();
         let (pkg_tx, pkg_rx) = mpsc::channel();
+        let (tab_tx, tab_rx) = mpsc::channel();
         let corpus_count = FailureCorpus::load(Path::new(".dedex/failure_corpus.json"))
             .map(|c| c.entries.len())
             .unwrap_or(0);
@@ -381,8 +614,11 @@ impl Default for DedexApp {
             signatures: None,
             hybrid: HybridReport::default(),
             findings: Vec::new(),
+            billing_report: BillingEntitlementReport::default(),
             jni_xrefs: Vec::new(),
+            jni_filter: JniFilter::All,
             classes: Vec::new(),
+            class_locations: Arc::new(HashMap::new()),
             archive_files: Vec::new(),
             project_tree: FileTreeNode::default(),
             tree_epoch: 0,
@@ -396,8 +632,8 @@ impl Default for DedexApp {
             last_emu_output: None,
             left_tab: LeftTab::ProjectExplorer,
             right_tab: RightTab::SmaliAndCfg,
-            loaded_dex_buffers: Vec::new(),
-            loaded_so_buffers: Vec::new(),
+            loaded_dex_buffers: Arc::new(Vec::new()),
+            loaded_so_buffers: Arc::new(Vec::new()),
             loaded_archive_raw: None,
             show_left_panel: true,
             left_minimized: false,
@@ -409,22 +645,34 @@ impl Default for DedexApp {
             dark_mode: true,
             active_dialog: ActiveDialog::None,
             focus_search_next: false,
+            show_editor_find: false,
+            editor_find_query: String::new(),
+            editor_line_numbers: true,
+            editor_word_wrap: false,
+            csv_table_mode: true,
+            editor_edit_mode: false,
             max_insns: 250_000,
             max_blocks: 32_768,
             corpus_count,
             icon_tex: None,
             proguard_map: None,
             adb_path: "adb".to_string(),
+            keystore: KeystoreConfig::default(),
             active_decompiler: "DeDex".to_string(),
             console: ConsolePanelState::default(),
             bg_tx,
             bg_rx,
             bg_pending: 0,
+            active_bg_title: String::new(),
+            status_progress: None,
             prog_tx,
             prog_rx,
             pkg_tx,
             pkg_rx,
             pkg_loading: false,
+            tab_tx,
+            tab_rx,
+            tab_loading: false,
             tool_downloads: HashMap::new(),
         }
     }
@@ -440,8 +688,9 @@ impl DedexApp {
     }
 
     fn close_package(&mut self) {
-        self.loaded_dex_buffers.clear();
-        self.loaded_so_buffers.clear();
+        self.loaded_dex_buffers = Arc::new(Vec::new());
+        self.loaded_so_buffers = Arc::new(Vec::new());
+        self.class_locations = Arc::new(HashMap::new());
         self.loaded_archive_raw = None;
         self.classes.clear();
         self.archive_files.clear();
@@ -466,6 +715,26 @@ impl DedexApp {
         }
         if p.ends_with(".dedex.json") {
             self.import_project_from_input();
+            return;
+        }
+        let lower_p = p.to_ascii_lowercase();
+        let is_standalone_viewer = lower_p.ends_with(".csv")
+            || lower_p.ends_with(".tsv")
+            || lower_p.ends_with(".html")
+            || lower_p.ends_with(".htm")
+            || lower_p.ends_with(".txt")
+            || lower_p.ends_with(".text")
+            || lower_p.ends_with(".java")
+            || lower_p.ends_with(".class")
+            || lower_p.ends_with(".json")
+            || lower_p.ends_with(".xml")
+            || lower_p.ends_with(".smali")
+            || lower_p.ends_with(".md")
+            || lower_p.ends_with(".log")
+            || lower_p.ends_with(".properties");
+        if is_standalone_viewer && Path::new(&p).is_file() {
+            self.open_archive_file(&p);
+            self.status_msg = format!("Opened file: {p}");
             return;
         }
         let budget = self.current_budget();
@@ -545,6 +814,7 @@ impl DedexApp {
 
             let mut symbol_index = SymbolIndex::new();
             let mut classes = Vec::new();
+            let mut class_locations: HashMap<String, (usize, u32)> = HashMap::new();
             let mut observed_strings = Vec::new();
 
             for (d_idx, raw) in loaded_dex_buffers.iter().enumerate() {
@@ -576,6 +846,9 @@ impl DedexApp {
                     }
                     for i in 0..dex.class_count() {
                         if let Ok(c) = dex.class_outline(i) {
+                            class_locations
+                                .entry(c.descriptor.clone())
+                                .or_insert((d_idx, i));
                             symbol_index.insert(IndexedItem {
                                 kind: "class",
                                 text: c.descriptor.clone(),
@@ -601,7 +874,10 @@ impl DedexApp {
                 parsed_libs.iter().map(|(n, e)| (n.as_str(), e)).collect();
 
             let jni_xrefs = resolve_jni_xrefs(&dex_refs, &lib_refs);
+            let billing_report =
+                analyze_billing_and_entitlements(manifest.as_ref(), &dex_refs, &budget);
             let mut findings = run_security_playbook(manifest.as_ref(), &observed_strings);
+            findings.extend(billing_report.security_findings.clone());
             for (lib_name, elf) in &parsed_libs {
                 if let Some(ro) = elf.section_bytes(".rodata") {
                     findings.extend(scan_rodata_advisories(lib_name, ro));
@@ -617,11 +893,13 @@ impl DedexApp {
                 signatures,
                 hybrid,
                 findings,
+                billing_report,
                 jni_xrefs,
                 classes,
+                class_locations: Arc::new(class_locations),
                 archive_files,
-                loaded_dex_buffers,
-                loaded_so_buffers: lib_buffers,
+                loaded_dex_buffers: Arc::new(loaded_dex_buffers),
+                loaded_so_buffers: Arc::new(lib_buffers),
                 loaded_archive_raw,
                 symbol_index,
                 project_tree,
@@ -639,60 +917,14 @@ impl DedexApp {
         budget: &BudgetConfig,
         show_full_file: bool,
     ) -> Option<OpenClassTab> {
-        for raw in &self.loaded_dex_buffers {
-            if let Ok(dex) = DexFile::parse(raw) {
-                for i in 0..dex.class_count() {
-                    if let Ok(outline) = dex.class_outline(i) {
-                        if outline.descriptor == desc {
-                            let mut cls = decompile_class(&dex, &outline, budget);
-                            cls.methods = cls
-                                .methods
-                                .into_iter()
-                                .map(|m| verify_and_heal_method(m, None))
-                                .collect();
-                            let mut recomp = emit_recompilable_java_unit(&dex, &outline, &cls);
-                            if let Some(map) = &self.proguard_map {
-                                let retraced = map.retrace_class(&cls.java_name);
-                                if retraced != cls.java_name {
-                                    let short_orig =
-                                        retraced.rsplit('.').next().unwrap_or(retraced);
-                                    let short_obf =
-                                        cls.java_name.rsplit('.').next().unwrap_or(&cls.java_name);
-                                    recomp = format!(
-                                        "// ProGuard retraced: {} -> {}\n{}",
-                                        cls.java_name,
-                                        retraced,
-                                        recomp.replace(short_obf, short_orig)
-                                    );
-                                }
-                            }
-                            let display_java = self
-                                .proguard_map
-                                .as_ref()
-                                .map(|m| m.retrace_class(&cls.java_name).to_string())
-                                .unwrap_or_else(|| cls.java_name.clone());
-                            let short_name = display_java
-                                .rsplit('.')
-                                .next()
-                                .unwrap_or(&display_java)
-                                .to_string();
-                            return Some(OpenClassTab {
-                                descriptor: desc.to_string(),
-                                short_name,
-                                is_dalvik: true,
-                                content: EditorTabContent::DalvikClass {
-                                    decompiled: cls,
-                                    recompilable_java: recomp,
-                                    selected_method_idx: 0,
-                                    show_full_file,
-                                },
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        None
+        decompile_class_entry_from_buffers(
+            &self.loaded_dex_buffers,
+            &self.class_locations,
+            self.proguard_map.as_ref(),
+            desc,
+            budget,
+            show_full_file,
+        )
     }
 
     fn select_class(&mut self, desc: &str) {
@@ -703,10 +935,32 @@ impl DedexApp {
             return;
         }
         let budget = self.current_budget();
-        if let Some(tab) = self.decompile_class_entry(desc, &budget, false) {
-            self.open_tabs.push(tab);
-            self.active_center_tab = self.open_tabs.len().saturating_sub(1);
-        }
+        let dex_buffers = Arc::clone(&self.loaded_dex_buffers);
+        let class_locations = Arc::clone(&self.class_locations);
+        let proguard_map = self.proguard_map.clone();
+        let desc_owned = desc.to_string();
+        let tab_tx = self.tab_tx.clone();
+        let prog_tx = self.prog_tx.clone();
+        self.tab_loading = true;
+        self.status_progress = Some((0.25, format!("Decompiling {desc}...")));
+        std::thread::spawn(move || {
+            if let Some(tab) = decompile_class_entry_from_buffers(
+                &dex_buffers,
+                &class_locations,
+                proguard_map.as_ref(),
+                &desc_owned,
+                &budget,
+                false,
+            ) {
+                let _ = tab_tx.send(tab);
+            }
+            let _ = prog_tx.send(ProgressMsg::Finished {
+                tool_id: "__tab__".to_string(),
+                title: "Decompile Class".to_string(),
+                output: format!("Decompiled {desc_owned}"),
+                success: true,
+            });
+        });
     }
 
     fn lift_native_buffer_to_source(&self, lib_name: &str, raw: &[u8]) -> String {
@@ -744,6 +998,66 @@ impl DedexApp {
         )
     }
 
+    fn load_extra_native_libraries(&mut self) {
+        if let Some(picked) = pick_android_file_windows() {
+            let path = Path::new(&picked);
+            let budget = self.current_budget();
+            let mut merged: Vec<(String, Vec<u8>)> = (*self.loaded_so_buffers).clone();
+            let mut added = 0usize;
+            if let Ok(bytes) = std::fs::read(path) {
+                if path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("apk") || e.eq_ignore_ascii_case("aab"))
+                {
+                    if let Ok(zip) = LenientZip::parse(&bytes) {
+                        for entry in zip.native_lib_entries() {
+                            if let Ok(raw) = zip.read_entry(entry, &budget) {
+                                if !merged.iter().any(|(n, _)| n == &entry.name) {
+                                    merged.push((entry.name.clone(), raw));
+                                    added += 1;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("extra.so")
+                        .to_string();
+                    if !merged.iter().any(|(n, _)| n == &name) {
+                        merged.push((name, bytes));
+                        added += 1;
+                    }
+                }
+            }
+            if added > 0 {
+                self.loaded_so_buffers = Arc::new(merged);
+                let parsed_dex: Vec<DexFile<'_>> = self
+                    .loaded_dex_buffers
+                    .iter()
+                    .filter_map(|b| DexFile::parse(b).ok())
+                    .collect();
+                let dex_refs: Vec<&DexFile<'_>> = parsed_dex.iter().collect();
+                let parsed_libs: Vec<(String, ElfFile<'_>)> = self
+                    .loaded_so_buffers
+                    .iter()
+                    .filter_map(|(n, b)| ElfFile::parse(b).ok().map(|e| (n.clone(), e)))
+                    .collect();
+                let lib_refs: Vec<(&str, &ElfFile<'_>)> =
+                    parsed_libs.iter().map(|(n, e)| (n.as_str(), e)).collect();
+                self.jni_xrefs = resolve_jni_xrefs(&dex_refs, &lib_refs);
+                self.status_msg = format!(
+                    "Loaded {added} extra .so libraries and re-resolved {} JNI xrefs.",
+                    self.jni_xrefs.len()
+                );
+            } else {
+                self.status_msg = "No new .so libraries found in selected file(s).".to_string();
+            }
+        }
+    }
+
     fn open_archive_file(&mut self, file_path: &str) {
         if let Some(existing_idx) = self
             .open_tabs
@@ -759,19 +1073,43 @@ impl DedexApp {
             .unwrap_or(file_path)
             .to_string();
 
-        if let Some((_, raw)) = self.loaded_so_buffers.iter().find(|(n, _)| n == file_path) {
-            let code = self.lift_native_buffer_to_source(file_path, raw);
-            self.open_tabs.push(OpenClassTab {
-                descriptor: file_path.to_string(),
-                short_name,
-                is_dalvik: false,
-                content: EditorTabContent::NativeOrFile {
-                    archive_path: file_path.to_string(),
-                    code,
-                    is_native_so: true,
-                },
+        if let Some(so_idx) = self
+            .loaded_so_buffers
+            .iter()
+            .position(|(n, _)| n == file_path)
+        {
+            let so_buffers = Arc::clone(&self.loaded_so_buffers);
+            let jni_xrefs = self.jni_xrefs.clone();
+            let budget = self.current_budget();
+            let path_owned = file_path.to_string();
+            let short_owned = short_name.clone();
+            let tab_tx = self.tab_tx.clone();
+            let prog_tx = self.prog_tx.clone();
+            self.tab_loading = true;
+            self.status_progress = Some((0.25, format!("Decompiling {short_name}...")));
+            std::thread::spawn(move || {
+                let code = if let Some((name, raw)) = so_buffers.get(so_idx) {
+                    lift_native_buffer_with_xrefs(name, raw, &jni_xrefs, &budget)
+                } else {
+                    String::new()
+                };
+                let _ = tab_tx.send(OpenClassTab {
+                    descriptor: path_owned.clone(),
+                    short_name: short_owned.clone(),
+                    is_dalvik: false,
+                    content: EditorTabContent::NativeOrFile {
+                        archive_path: path_owned,
+                        code,
+                        is_native_so: true,
+                    },
+                });
+                let _ = prog_tx.send(ProgressMsg::Finished {
+                    tool_id: "__tab__".to_string(),
+                    title: "Decompile Native .so".to_string(),
+                    output: format!("Decompiled {short_owned}"),
+                    success: true,
+                });
             });
-            self.active_center_tab = self.open_tabs.len().saturating_sub(1);
             return;
         }
 
@@ -784,9 +1122,17 @@ impl DedexApp {
             return;
         }
 
-        let content = if file_path.starts_with("dedex_out") && Path::new(file_path).is_file() {
-            std::fs::read_to_string(file_path)
-                .unwrap_or_else(|e| format!("// Failed to read '{file_path}': {e}\n"))
+        let content = if (file_path.starts_with("dedex_out") || Path::new(file_path).is_file())
+            && Path::new(file_path).is_file()
+        {
+            if file_path.to_ascii_lowercase().ends_with(".class") {
+                std::fs::read(file_path)
+                    .map(|raw| format_java_class_preview(&raw, file_path))
+                    .unwrap_or_else(|e| format!("// Failed to read '{file_path}': {e}\n"))
+            } else {
+                std::fs::read_to_string(file_path)
+                    .unwrap_or_else(|e| format!("// Failed to read '{file_path}': {e}\n"))
+            }
         } else if file_path.ends_with("AndroidManifest.xml") {
             if let Some(mf) = &self.manifest {
                 mf.xml_text.clone()
@@ -802,6 +1148,8 @@ impl DedexApp {
                             decode_axml(&raw)
                                 .map(|m| m.xml_text)
                                 .unwrap_or_else(|_| String::from_utf8_lossy(&raw).into_owned())
+                        } else if file_path.to_ascii_lowercase().ends_with(".class") {
+                            format_java_class_preview(&raw, file_path)
                         } else if let Ok(text) = std::str::from_utf8(&raw) {
                             text.chars().take(120_000).collect()
                         } else {
@@ -911,30 +1259,57 @@ impl DedexApp {
 
         let out_root = Path::new("dedex_out").join(safe_stem);
         let budget = self.current_budget();
-        match decompile_whole_package(
-            &out_root,
-            self.manifest.as_ref(),
-            &self.hybrid,
-            &self.loaded_dex_buffers,
-            &self.loaded_so_buffers,
-            &self.jni_xrefs,
-            &budget,
-        ) {
-            Ok(stats) => {
-                self.status_msg = format!(
-                    "Decompiled whole package to {}: {} Java classes, {} Smali units, {} native .so libs",
-                    out_root.display(),
-                    stats.classes_written,
-                    stats.smali_written,
-                    stats.native_libs_written
-                );
-                self.console
-                    .log_to_console("Decompile All", &self.status_msg);
+        let manifest = self.manifest.clone();
+        let hybrid = self.hybrid.clone();
+        let dex_buffers = Arc::clone(&self.loaded_dex_buffers);
+        let so_buffers = Arc::clone(&self.loaded_so_buffers);
+        let jni_xrefs = self.jni_xrefs.clone();
+        let tx = self.prog_tx.clone();
+        self.status_progress = Some((0.05, "Starting whole-package decompile...".to_string()));
+        self.status_msg = format!("Decompiling whole package to {}...", out_root.display());
+        std::thread::spawn(move || {
+            let tx_prog = tx.clone();
+            match decompile_whole_package_with_progress(
+                &out_root,
+                manifest.as_ref(),
+                &hybrid,
+                &dex_buffers,
+                &so_buffers,
+                &jni_xrefs,
+                &budget,
+                move |progress, status| {
+                    let _ = tx_prog.send(ProgressMsg::Update {
+                        tool_id: "__status__".to_string(),
+                        progress,
+                        status,
+                    });
+                },
+            ) {
+                Ok(stats) => {
+                    let msg = format!(
+                        "Decompiled whole package to {}: {} Java classes, {} Smali units, {} native .so libs",
+                        out_root.display(),
+                        stats.classes_written,
+                        stats.smali_written,
+                        stats.native_libs_written
+                    );
+                    let _ = tx.send(ProgressMsg::Finished {
+                        tool_id: "__status__".to_string(),
+                        title: "Decompile Whole Package".to_string(),
+                        output: msg,
+                        success: true,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(ProgressMsg::Finished {
+                        tool_id: "__status__".to_string(),
+                        title: "Decompile Whole Package".to_string(),
+                        output: format!("Whole package decompile failed: {e}"),
+                        success: false,
+                    });
+                }
             }
-            Err(e) => {
-                self.status_msg = format!("Whole package decompile failed: {e}");
-            }
-        }
+        });
     }
 
     fn decompile_active_file(&mut self) {
@@ -1065,7 +1440,7 @@ impl DedexApp {
         };
         let desc = tab.descriptor;
         let budget = self.current_budget();
-        for raw in &self.loaded_dex_buffers {
+        for raw in self.loaded_dex_buffers.iter() {
             if let Ok(dex) = DexFile::parse(raw) {
                 for i in 0..dex.class_count() {
                     if let Ok(outline) = dex.class_outline(i) {
@@ -1117,7 +1492,7 @@ impl DedexApp {
         };
         let desc = tab.descriptor;
         let budget = self.current_budget();
-        for raw in &self.loaded_dex_buffers {
+        for raw in self.loaded_dex_buffers.iter() {
             if let Ok(dex) = DexFile::parse(raw) {
                 for i in 0..dex.class_count() {
                     if let Ok(outline) = dex.class_outline(i) {
@@ -1169,17 +1544,36 @@ impl DedexApp {
         }
     }
 
+    fn signer_extra_args(&self) -> String {
+        let ks = self.keystore.path.trim().trim_matches('"');
+        if ks.is_empty() {
+            return String::new();
+        }
+        let mut extra = format!(" --ks '{ks}'");
+        if !self.keystore.alias.trim().is_empty() {
+            extra.push_str(&format!(" --ksAlias '{}'", self.keystore.alias.trim()));
+        }
+        if !self.keystore.ks_pass.is_empty() {
+            extra.push_str(&format!(" --ksPass '{}'", self.keystore.ks_pass));
+        }
+        if !self.keystore.key_pass.is_empty() {
+            extra.push_str(&format!(" --keyPass '{}'", self.keystore.key_pass));
+        }
+        extra
+    }
+
     fn run_uber_apk_signer(&mut self) {
         let apk = self.path_input.trim().trim_matches('"').to_string();
         if apk.is_empty() || !apk.to_ascii_lowercase().ends_with(".apk") {
             self.status_msg = "Open or enter a valid .apk path to sign.".to_string();
             return;
         }
+        let extra = self.signer_extra_args();
         let ps = format!(
             "$jar = Get-ChildItem 'dedex_tools\\uber-apk-signer' -Recurse -Filter '*.jar' -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName; \
              if (-not $jar) {{ throw 'Uber APK Signer not installed. Download it from Plugins -> Marketplace.' }}; \
              New-Item -ItemType Directory -Force -Path 'dedex_out\\signed' | Out-Null; \
-             & java -jar $jar -a '{apk}' -o 'dedex_out\\signed'"
+             & java -jar $jar -a '{apk}' -o 'dedex_out\\signed'{extra}"
         );
         self.spawn_bg_command(
             "Sign APK (Uber APK Signer)",
@@ -1236,6 +1630,7 @@ impl DedexApp {
             );
             return;
         }
+        let extra = self.signer_extra_args();
         let ps = format!(
             "$apktool = Get-ChildItem 'dedex_tools\\apktool' -Recurse -Filter '*.jar' -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName; \
              if (-not $apktool) {{ throw 'Apktool not installed. Download it from Plugins -> Marketplace.' }}; \
@@ -1244,7 +1639,7 @@ impl DedexApp {
              & java -jar $apktool b '{apktool_dir}' -o $unsigned; \
              if ($LASTEXITCODE -ne 0) {{ throw ('Apktool rebuild failed with exit code ' + $LASTEXITCODE) }}; \
              $signer = Get-ChildItem 'dedex_tools\\uber-apk-signer' -Recurse -Filter '*.jar' -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName; \
-             if ($signer) {{ & java -jar $signer -a $unsigned -o 'dedex_out\\signed' }} else {{ Write-Output ('Rebuilt unsigned APK (install Uber APK Signer to auto-sign): ' + $unsigned) }}"
+             if ($signer) {{ & java -jar $signer -a $unsigned -o 'dedex_out\\signed'{extra} }} else {{ Write-Output ('Rebuilt unsigned APK (install Uber APK Signer to auto-sign): ' + $unsigned) }}"
         );
         self.spawn_bg_command(
             "Rebuild & Sign APK (Apktool + Uber Signer)",
@@ -1282,6 +1677,7 @@ impl DedexApp {
         timeout_secs: u64,
     ) {
         self.bg_pending += 1;
+        self.active_bg_title = title.to_string();
         self.status_msg = format!("Running {title}...");
         spawn_shell_task(
             self.bg_tx.clone(),
@@ -1631,6 +2027,31 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
             }
             Err(e) => self.status_msg = format!("Gradle export error: {e}"),
         }
+    }
+
+    fn run_billing_audit_now(&mut self) {
+        if self.loaded_dex_buffers.is_empty() && self.manifest.is_none() {
+            self.status_msg = "Open an APK or DEX first to run Billing & License Audit.".into();
+            return;
+        }
+        let budget = self.current_budget();
+        let parsed_dex: Vec<DexFile<'_>> = self
+            .loaded_dex_buffers
+            .iter()
+            .filter_map(|b| DexFile::parse(b).ok())
+            .collect();
+        let dex_refs: Vec<&DexFile<'_>> = parsed_dex.iter().collect();
+        self.billing_report =
+            analyze_billing_and_entitlements(self.manifest.as_ref(), &dex_refs, &budget);
+        self.show_right_panel = true;
+        self.right_minimized = false;
+        self.right_tab = RightTab::SecurityAudit;
+        self.status_msg = format!(
+            "Billing Audit: {} SDK(s), {} entitlement symbols, {} finding(s)",
+            self.billing_report.billing_sdks_detected.len(),
+            self.billing_report.entitlement_symbols.len(),
+            self.billing_report.security_findings.len()
+        );
     }
 
     fn export_security_report(&mut self) {
@@ -1984,19 +2405,133 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
                 }
             }
             RightTab::JniXrefs => {
-                let mut jump_target: Option<String> = None;
+                let mut resolved_cnt = 0usize;
+                let mut dynamic_cnt = 0usize;
+                let mut unresolved_cnt = 0usize;
                 for x in &self.jni_xrefs {
+                    match x.binding_kind {
+                        JniBindingKind::StaticExport
+                        | JniBindingKind::StaticOverloadedExport => resolved_cnt += 1,
+                        JniBindingKind::DynamicRegisterNatives => dynamic_cnt += 1,
+                        JniBindingKind::Unresolved => unresolved_cnt += 1,
+                    }
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(format!(
+                        "JNI Bindings ({}) —",
+                        self.jni_xrefs.len()
+                    ));
+                    ui.colored_label(
+                        egui::Color32::from_rgb(80, 200, 120),
+                        format!("Static: {resolved_cnt}"),
+                    );
+                    ui.colored_label(
+                        egui::Color32::from_rgb(235, 185, 65),
+                        format!("Dynamic: {dynamic_cnt}"),
+                    );
+                    ui.colored_label(
+                        egui::Color32::GRAY,
+                        format!("Unresolved: {unresolved_cnt}"),
+                    );
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(&mut self.jni_filter, JniFilter::All, "All");
+                    ui.selectable_value(
+                        &mut self.jni_filter,
+                        JniFilter::Resolved,
+                        format!("Static ({resolved_cnt})"),
+                    );
+                    ui.selectable_value(
+                        &mut self.jni_filter,
+                        JniFilter::Dynamic,
+                        format!("Dynamic ({dynamic_cnt})"),
+                    );
+                    ui.selectable_value(
+                        &mut self.jni_filter,
+                        JniFilter::Unresolved,
+                        format!("Unresolved ({unresolved_cnt})"),
+                    );
                     if ui
-                        .link(format!(
-                            "{}::{} -> {:?}",
-                            x.java_class, x.method_name, x.binding_kind
-                        ))
+                        .small_button("📂 Load Split APK / .so...")
+                        .on_hover_text("Load an ABI split APK (e.g. split_config.arm64_v8a.apk) or .so to resolve missing JNI symbols")
                         .clicked()
                     {
-                        jump_target = Some(x.java_class.clone());
+                        self.load_extra_native_libraries();
+                    }
+                });
+                if self.loaded_so_buffers.is_empty() && !self.jni_xrefs.is_empty() {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(235, 185, 65),
+                        "⚠ No .so libraries found in this APK (common for split base.apk). Load the ABI split APK or .so above to resolve.",
+                    );
+                }
+                ui.separator();
+
+                let mut jump_target: Option<String> = None;
+                let mut shown = 0usize;
+                for x in &self.jni_xrefs {
+                    let matches = match self.jni_filter {
+                        JniFilter::All => true,
+                        JniFilter::Resolved => matches!(
+                            x.binding_kind,
+                            JniBindingKind::StaticExport | JniBindingKind::StaticOverloadedExport
+                        ),
+                        JniFilter::Dynamic => {
+                            matches!(x.binding_kind, JniBindingKind::DynamicRegisterNatives)
+                        }
+                        JniFilter::Unresolved => {
+                            matches!(x.binding_kind, JniBindingKind::Unresolved)
+                        }
+                    };
+                    if !matches {
+                        continue;
+                    }
+                    shown += 1;
+
+                    let pretty_class = x
+                        .java_class
+                        .trim_start_matches('L')
+                        .trim_end_matches(';')
+                        .replace('/', ".");
+                    let (badge, badge_color) = match x.binding_kind {
+                        JniBindingKind::StaticExport => {
+                            ("[Static]", egui::Color32::from_rgb(80, 200, 120))
+                        }
+                        JniBindingKind::StaticOverloadedExport => {
+                            ("[Overloaded]", egui::Color32::from_rgb(80, 200, 120))
+                        }
+                        JniBindingKind::DynamicRegisterNatives => {
+                            ("[Dynamic]", egui::Color32::from_rgb(235, 185, 65))
+                        }
+                        JniBindingKind::Unresolved => ("[Unresolved]", egui::Color32::GRAY),
+                    };
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(badge_color, badge);
+                        if ui
+                            .link(format!("{pretty_class}::{}", x.method_name))
+                            .clicked()
+                        {
+                            jump_target = Some(x.java_class.clone());
+                        }
+                    });
+                    if let Some(lib) = &x.matched_lib {
+                        let addr_str = x
+                            .matched_addr
+                            .map(|a| format!(" @ 0x{a:x}"))
+                            .unwrap_or_default();
+                        let sym_str = x
+                            .matched_symbol
+                            .as_deref()
+                            .map(|s| format!(" ({s})"))
+                            .unwrap_or_default();
+                        ui.small(format!("Native: {lib}{addr_str}{sym_str}"));
                     }
                     ui.monospace(&x.c_signature);
                     ui.separator();
+                }
+                if shown == 0 {
+                    ui.label("No JNI bindings match the selected filter.");
                 }
                 if let Some(cls_desc) = jump_target {
                     self.select_class(&cls_desc);
@@ -2047,15 +2582,46 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
                 ui.separator();
                 if let Some(sig) = &self.signatures {
                     ui.strong("APK Signatures:");
-                    ui.label(format!(
-                        "v1: {} | v2: {} | v3: {} | v3.1: {} | v4: {} | Certs: {}",
-                        sig.has_v1,
-                        sig.has_v2,
-                        sig.has_v3,
-                        sig.has_v3_1,
-                        sig.has_v4,
-                        sig.certificates.len()
-                    ));
+                    let schemes = [
+                        ("v1", sig.has_v1),
+                        ("v2", sig.has_v2),
+                        ("v3", sig.has_v3),
+                        ("v3.1", sig.has_v3_1),
+                        ("v4", sig.has_v4),
+                        ("SourceStamp", sig.has_source_stamp),
+                    ];
+                    let active_schemes: Vec<&str> = schemes
+                        .iter()
+                        .filter_map(|(name, active)| if *active { Some(*name) } else { None })
+                        .collect();
+                    ui.horizontal_wrapped(|ui| {
+                        if active_schemes.is_empty() {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(235, 185, 65),
+                                "No signature schemes detected",
+                            );
+                        } else {
+                            for name in &active_schemes {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(80, 200, 120),
+                                    format!("✓ {name}"),
+                                );
+                            }
+                        }
+                        ui.weak(format!("({} cert(s))", sig.certificates.len()));
+                    });
+                    for (idx, cert) in sig.certificates.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.strong(format!("Cert #{}:", idx + 1));
+                            if ui.small_button("Copy SHA-256").clicked() {
+                                ui.ctx().copy_text(cert.sha256.clone());
+                                self.status_msg = "Copied certificate SHA-256.".to_string();
+                            }
+                        });
+                        ui.monospace(format!("SHA-256: {}", cert.sha256));
+                        ui.monospace(format!("SHA-1:   {}", cert.sha1));
+                        ui.monospace(format!("MD5:     {}", cert.md5));
+                    }
                     ui.separator();
                 }
                 if let Some(mf) = &self.manifest {
@@ -2069,6 +2635,49 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
                 }
             }
             RightTab::SecurityAudit => {
+                ui.strong("💳 Billing, License & Entitlement Audit");
+                ui.small(format!(
+                    "Permissions: BILLING={} | CHECK_LICENSE={} | SDKs: {}",
+                    self.billing_report.has_billing_permission,
+                    self.billing_report.has_check_license_permission,
+                    if self.billing_report.billing_sdks_detected.is_empty() {
+                        "None".to_string()
+                    } else {
+                        self.billing_report.billing_sdks_detected.join(", ")
+                    }
+                ));
+                let mut jump_cls: Option<String> = None;
+                if !self.billing_report.entitlement_symbols.is_empty() {
+                    ui.collapsing(
+                        format!(
+                            "Entitlement / Billing Symbols ({})",
+                            self.billing_report.entitlement_symbols.len()
+                        ),
+                        |ui| {
+                            for sym in &self.billing_report.entitlement_symbols {
+                                if ui
+                                    .link(format!(
+                                        "[{:?}] {}::{}",
+                                        sym.category, sym.class_desc, sym.method_name
+                                    ))
+                                    .clicked()
+                                {
+                                    jump_cls = Some(sym.class_desc.clone());
+                                }
+                                for t in &sym.controlled_tests {
+                                    ui.small(format!(
+                                        "   seed={} -> {} (steps={}, partial={})",
+                                        t.seed, t.return_value, t.steps_executed, t.hit_unsupported
+                                    ));
+                                }
+                            }
+                        },
+                    );
+                }
+                if let Some(cls_desc) = jump_cls {
+                    self.select_class(&cls_desc);
+                }
+                ui.separator();
                 for f in &self.findings {
                     ui.strong(format!("[{:?}] {} ({})", f.severity, f.title, f.rule_id));
                     ui.label(&f.evidence);
@@ -2109,8 +2718,10 @@ impl eframe::App for DedexApp {
                     self.signatures = payload.signatures;
                     self.hybrid = payload.hybrid;
                     self.findings = payload.findings;
+                    self.billing_report = payload.billing_report;
                     self.jni_xrefs = payload.jni_xrefs;
                     self.classes = payload.classes;
+                    self.class_locations = payload.class_locations;
                     self.archive_files = payload.archive_files;
                     self.loaded_dex_buffers = payload.loaded_dex_buffers;
                     self.loaded_so_buffers = payload.loaded_so_buffers;
@@ -2157,8 +2768,21 @@ impl eframe::App for DedexApp {
                 }
             }
         }
-        if self.pkg_loading {
+        if self.pkg_loading || self.tab_loading {
             ctx.request_repaint();
+        }
+        while let Ok(tab) = self.tab_rx.try_recv() {
+            self.tab_loading = false;
+            if let Some(existing_idx) = self
+                .open_tabs
+                .iter()
+                .position(|t| t.descriptor == tab.descriptor)
+            {
+                self.active_center_tab = existing_idx;
+            } else {
+                self.open_tabs.push(tab);
+                self.active_center_tab = self.open_tabs.len().saturating_sub(1);
+            }
         }
         while let Ok(msg) = self.prog_rx.try_recv() {
             match msg {
@@ -2167,15 +2791,19 @@ impl eframe::App for DedexApp {
                     progress,
                     status,
                 } => {
-                    self.tool_downloads.insert(
-                        tool_id,
-                        ToolDownloadState {
-                            progress,
-                            status,
-                            active: true,
-                            failed: false,
-                        },
-                    );
+                    if tool_id == "__status__" {
+                        self.status_progress = Some((progress, status));
+                    } else {
+                        self.tool_downloads.insert(
+                            tool_id,
+                            ToolDownloadState {
+                                progress,
+                                status,
+                                active: true,
+                                failed: false,
+                            },
+                        );
+                    }
                 }
                 ProgressMsg::Finished {
                     tool_id,
@@ -2183,34 +2811,47 @@ impl eframe::App for DedexApp {
                     output,
                     success,
                 } => {
-                    self.console.log_to_console(&title, &output);
-                    if success {
-                        self.tool_downloads.insert(
-                            tool_id,
-                            ToolDownloadState {
-                                progress: 1.0,
-                                status: "Completed — Ready to use".to_string(),
-                                active: false,
-                                failed: false,
-                            },
-                        );
-                        self.status_msg = format!("Completed: {title}");
+                    if tool_id == "__tab__" {
+                        self.tab_loading = false;
+                        self.status_progress = None;
+                        self.status_msg = output;
+                    } else if tool_id == "__status__" {
+                        self.console.log_to_console(&title, &output);
+                        self.status_progress = None;
+                        self.status_msg = output;
                     } else {
-                        self.tool_downloads.insert(
-                            tool_id,
-                            ToolDownloadState {
-                                progress: 0.0,
-                                status: "Failed (see Console output)".to_string(),
-                                active: false,
-                                failed: true,
-                            },
-                        );
-                        self.status_msg = format!("Failed: {title}");
+                        self.console.log_to_console(&title, &output);
+                        if success {
+                            self.tool_downloads.insert(
+                                tool_id,
+                                ToolDownloadState {
+                                    progress: 1.0,
+                                    status: "Completed — Ready to use".to_string(),
+                                    active: false,
+                                    failed: false,
+                                },
+                            );
+                            self.status_msg = format!("Completed: {title}");
+                        } else {
+                            self.tool_downloads.insert(
+                                tool_id,
+                                ToolDownloadState {
+                                    progress: 0.0,
+                                    status: "Failed (see Console output)".to_string(),
+                                    active: false,
+                                    failed: true,
+                                },
+                            );
+                            self.status_msg = format!("Failed: {title}");
+                        }
                     }
                 }
             }
         }
-        if self.bg_pending > 0 || self.tool_downloads.values().any(|s| s.active) {
+        if self.bg_pending > 0
+            || self.status_progress.is_some()
+            || self.tool_downloads.values().any(|s| s.active)
+        {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
         if self.icon_tex.is_none() {
@@ -2249,6 +2890,9 @@ impl eframe::App for DedexApp {
             }
             if i.modifiers.ctrl && i.key_pressed(egui::Key::P) {
                 self.focus_search_next = true;
+            }
+            if i.modifiers.ctrl && i.key_pressed(egui::Key::F) {
+                self.show_editor_find = !self.show_editor_find;
             }
             if i.modifiers.ctrl && i.key_pressed(egui::Key::B) {
                 self.show_left_panel = !self.show_left_panel;
@@ -2503,6 +3147,13 @@ impl eframe::App for DedexApp {
                 });
 
                 ui.menu_button("🛠 Tools", |ui| {
+                    if ui
+                        .button("💳 Billing, License & Entitlement Audit")
+                        .clicked()
+                    {
+                        self.run_billing_audit_now();
+                        ui.close_menu();
+                    }
                     if ui.button("🛡 Run Security Audit Playbook").clicked() {
                         self.show_right_panel = true;
                         self.right_tab = RightTab::SecurityAudit;
@@ -2646,6 +3297,16 @@ impl eframe::App for DedexApp {
                     search_resp.request_focus();
                     self.focus_search_next = false;
                 }
+                ui.separator();
+                if ui
+                    .button("💳 Billing Audit")
+                    .on_hover_text(
+                        "One-click Subscription, Billing, License & Entitlement Analyzer",
+                    )
+                    .clicked()
+                {
+                    self.run_billing_audit_now();
+                }
                 if ui.button("🧪 Reverify (F5)").clicked() {
                     self.reverify_selected_method();
                 }
@@ -2669,7 +3330,42 @@ impl eframe::App for DedexApp {
                     self.console.minimized = false;
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label("F1: Shortcuts | F5: Reverify | Ctrl+`: Terminal | Ctrl+T: Theme");
+                    let active_prog: Option<(f32, String, bool)> =
+                        if let Some((p, lbl)) = &self.status_progress {
+                            Some((*p, lbl.clone(), false))
+                        } else if self.pkg_loading {
+                            Some((0.35, "Loading package...".to_string(), true))
+                        } else if self.bg_pending > 0 {
+                            let lbl = if self.active_bg_title.is_empty() {
+                                "Running background task...".to_string()
+                            } else {
+                                format!("{}...", self.active_bg_title)
+                            };
+                            Some((0.5, lbl, true))
+                        } else if let Some((id, dl)) =
+                            self.tool_downloads.iter().find(|(_, s)| s.active)
+                        {
+                            Some((dl.progress, format!("{id}: {}", dl.status), false))
+                        } else {
+                            None
+                        };
+
+                    if let Some((pct, label, indeterminate)) = active_prog {
+                        let bar_text = if indeterminate {
+                            "Working...".to_string()
+                        } else {
+                            format!("{}%", (pct.clamp(0.0, 1.0) * 100.0).round() as u32)
+                        };
+                        ui.add(
+                            egui::ProgressBar::new(pct.clamp(0.0, 1.0))
+                                .desired_width(150.0)
+                                .text(bar_text)
+                                .animate(true),
+                        );
+                        ui.small(label);
+                    } else {
+                        ui.label("F1: Shortcuts | F5: Reverify | Ctrl+`: Terminal | Ctrl+T: Theme");
+                    }
                 });
             });
         });
@@ -2890,6 +3586,75 @@ impl eframe::App for DedexApp {
             let dark_mode = self.dark_mode;
             let mut trigger_single_decompile = false;
             let mut trigger_save_single = false;
+            let show_find = self.show_editor_find;
+            let find_query = self.editor_find_query.clone();
+            let line_numbers = self.editor_line_numbers;
+            let word_wrap = self.editor_word_wrap;
+            let csv_table_mode = self.csv_table_mode;
+            let edit_mode = self.editor_edit_mode;
+
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.editor_line_numbers, "# Lines");
+                ui.checkbox(&mut self.editor_word_wrap, "↩ Wrap");
+                if ui.selectable_label(self.show_editor_find, "🔎 Find (Ctrl+F)").clicked() {
+                    self.show_editor_find = !self.show_editor_find;
+                }
+                if let Some(tab) = self.open_tabs.get(self.active_center_tab) {
+                    if let EditorTabContent::NativeOrFile {
+                        archive_path,
+                        is_native_so,
+                        ..
+                    } = &tab.content
+                    {
+                        if !*is_native_so {
+                            ui.checkbox(&mut self.editor_edit_mode, "✏ Edit");
+                            if matches!(
+                                SyntaxLanguage::from_path(archive_path),
+                                SyntaxLanguage::Csv
+                            ) {
+                                ui.checkbox(&mut self.csv_table_mode, "📊 CSV Table");
+                            }
+                        }
+                    }
+                }
+            });
+            if show_find {
+                ui.horizontal(|ui| {
+                    ui.label("Find in file:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.editor_find_query)
+                            .desired_width(220.0)
+                            .hint_text("Search text..."),
+                    );
+                    if !self.editor_find_query.is_empty() {
+                        let q = self.editor_find_query.to_ascii_lowercase();
+                        let count = self
+                            .open_tabs
+                            .get(self.active_center_tab)
+                            .map(|t| match &t.content {
+                                EditorTabContent::DalvikClass {
+                                    decompiled,
+                                    selected_method_idx,
+                                    ..
+                                } => decompiled
+                                    .methods
+                                    .get(*selected_method_idx)
+                                    .map(|m| m.data.code.to_ascii_lowercase().matches(&q).count())
+                                    .unwrap_or(0),
+                                EditorTabContent::NativeOrFile { code, .. } => {
+                                    code.to_ascii_lowercase().matches(&q).count()
+                                }
+                            })
+                            .unwrap_or(0);
+                        ui.small(format!("{count} match(es)"));
+                    }
+                    if ui.small_button("✖").clicked() {
+                        self.show_editor_find = false;
+                    }
+                });
+            }
+            ui.separator();
+
             if let Some(tab) = self.open_tabs.get_mut(self.active_center_tab) {
                 match &mut tab.content {
                     EditorTabContent::DalvikClass {
@@ -2945,10 +3710,15 @@ impl eframe::App for DedexApp {
                             });
                             ui.separator();
                             if let Some(m) = decompiled.methods.get(*selected_method_idx) {
-                                egui::ScrollArea::vertical().show(ui, |ui| {
-                                    let job = highlight_code(&m.data.code, dark_mode);
-                                    ui.label(job);
-                                });
+                                render_code_viewer(
+                                    ui,
+                                    &m.data.code,
+                                    "method.java",
+                                    dark_mode,
+                                    line_numbers,
+                                    word_wrap,
+                                    &find_query,
+                                );
                             }
                         }
                     }
@@ -2957,8 +3727,10 @@ impl eframe::App for DedexApp {
                         code,
                         is_native_so,
                     } => {
+                        let lang = SyntaxLanguage::from_path(archive_path);
                         ui.horizontal_wrapped(|ui| {
                             ui.heading(archive_path.as_str());
+                            ui.small(format!("[{lang:?}]"));
                             ui.separator();
                             let btn_lbl = if *is_native_so {
                                 "⚙ Decompile .so + Export CMake"
@@ -2973,23 +3745,23 @@ impl eframe::App for DedexApp {
                             }
                         });
                         ui.separator();
-                        if !*is_native_so
+                        let is_disk_editable = !*is_native_so
                             && archive_path.starts_with("dedex_out")
-                            && Path::new(archive_path).is_file()
-                        {
-                            egui::ScrollArea::vertical().show(ui, |ui| {
-                                ui.add_sized(
-                                    ui.available_size(),
-                                    egui::TextEdit::multiline(code)
-                                        .font(egui::TextStyle::Monospace)
-                                        .code_editor(),
-                                );
-                            });
+                            && Path::new(archive_path).is_file();
+                        if !*is_native_so && (edit_mode || is_disk_editable) {
+                            render_highlighted_editor(ui, code, archive_path, dark_mode, word_wrap);
+                        } else if lang == SyntaxLanguage::Csv && csv_table_mode {
+                            render_csv_table(ui, code, dark_mode);
                         } else {
-                            egui::ScrollArea::vertical().show(ui, |ui| {
-                                let job = highlight_code(code, dark_mode);
-                                ui.label(job);
-                            });
+                            render_code_viewer(
+                                ui,
+                                code,
+                                archive_path,
+                                dark_mode,
+                                line_numbers,
+                                word_wrap,
+                                &find_query,
+                            );
                         }
                     }
                 }
@@ -3012,6 +3784,7 @@ impl eframe::App for DedexApp {
             &mut self.max_blocks,
             &mut self.dark_mode,
             &mut self.adb_path,
+            &mut self.keystore,
             &mut self.active_decompiler,
             &self.tool_downloads,
             &mut self.status_msg,
@@ -3102,5 +3875,119 @@ fn main() -> eframe::Result<()> {
         "DeDex",
         options,
         Box::new(|_cc| Ok(Box::new(DedexApp::default()))),
+    )
+}
+
+fn decompile_class_entry_from_buffers(
+    dex_buffers: &[Vec<u8>],
+    class_locations: &HashMap<String, (usize, u32)>,
+    proguard_map: Option<&ProguardMapping>,
+    desc: &str,
+    budget: &BudgetConfig,
+    show_full_file: bool,
+) -> Option<OpenClassTab> {
+    let build_tab = |dex: &DexFile<'_>, outline: &dedex_dex::ClassOutline| -> OpenClassTab {
+        let mut cls = decompile_class(dex, outline, budget);
+        cls.methods = cls
+            .methods
+            .into_iter()
+            .map(|m| verify_and_heal_method(m, None))
+            .collect();
+        let mut recomp = emit_recompilable_java_unit(dex, outline, &cls);
+        if let Some(map) = proguard_map {
+            let retraced = map.retrace_class(&cls.java_name);
+            if retraced != cls.java_name {
+                let short_orig = retraced.rsplit('.').next().unwrap_or(retraced);
+                let short_obf = cls.java_name.rsplit('.').next().unwrap_or(&cls.java_name);
+                recomp = format!(
+                    "// ProGuard retraced: {} -> {}\n{}",
+                    cls.java_name,
+                    retraced,
+                    recomp.replace(short_obf, short_orig)
+                );
+            }
+        }
+        let display_java = proguard_map
+            .map(|m| m.retrace_class(&cls.java_name).to_string())
+            .unwrap_or_else(|| cls.java_name.clone());
+        let short_name = display_java
+            .rsplit('.')
+            .next()
+            .unwrap_or(&display_java)
+            .to_string();
+        OpenClassTab {
+            descriptor: desc.to_string(),
+            short_name,
+            is_dalvik: true,
+            content: EditorTabContent::DalvikClass {
+                decompiled: cls,
+                recompilable_java: recomp,
+                selected_method_idx: 0,
+                show_full_file,
+            },
+        }
+    };
+
+    if let Some(&(dex_idx, class_idx)) = class_locations.get(desc) {
+        if let Some(raw) = dex_buffers.get(dex_idx) {
+            if let Ok(dex) = DexFile::parse(raw) {
+                if let Ok(outline) = dex.class_outline(class_idx) {
+                    if outline.descriptor == desc {
+                        return Some(build_tab(&dex, &outline));
+                    }
+                }
+            }
+        }
+    }
+
+    for raw in dex_buffers {
+        if let Ok(dex) = DexFile::parse(raw) {
+            for i in 0..dex.class_count() {
+                if let Ok(outline) = dex.class_outline(i) {
+                    if outline.descriptor == desc {
+                        return Some(build_tab(&dex, &outline));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn lift_native_buffer_with_xrefs(
+    lib_name: &str,
+    raw: &[u8],
+    jni_xrefs: &[JniXref],
+    budget: &BudgetConfig,
+) -> String {
+    let Ok(elf) = ElfFile::parse(raw) else {
+        return format!("// Failed to parse ELF binary: {lib_name}\n");
+    };
+    let mut fns: Vec<(NativeFunctionHir, Option<String>)> = Vec::new();
+    for sym in elf
+        .dynamic_symbols
+        .iter()
+        .filter(|s| s.is_defined && s.is_function)
+        .take(200)
+    {
+        let sig = jni_xrefs
+            .iter()
+            .find(|x| x.matched_symbol.as_deref() == Some(sym.name.as_str()))
+            .map(|x| x.c_signature.clone());
+        let art = decompile_native_symbol(&elf, sym, sig.as_deref(), budget);
+        fns.push((art.data, sig));
+    }
+    if fns.is_empty() {
+        return format!(
+            "// No defined exported functions found in {lib_name} (ABI: {:?})\n",
+            elf.abi
+        );
+    }
+    let refs: Vec<(&NativeFunctionHir, Option<&str>)> =
+        fns.iter().map(|(h, s)| (h, s.as_deref())).collect();
+    let proj = emit_cmake_jni_project(lib_name, &refs);
+    format!(
+        "// Decompiled {lib_name} ({} functions, ABI: {:?})\n\n{}",
+        proj.function_count, elf.abi, proj.source_c
     )
 }

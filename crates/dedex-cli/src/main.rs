@@ -5,7 +5,7 @@ use std::env;
 use std::path::Path;
 use std::process::ExitCode;
 
-use dedex_agent::triage_package;
+use dedex_agent::{analyze_billing_and_entitlements, triage_package};
 use dedex_container::{
     decode_aab_manifest_proto, decode_axml, inspect_signatures, LenientZip, ManifestSummary,
     ResourceTable, SignatureReport,
@@ -144,6 +144,7 @@ fn main() -> ExitCode {
         }
         "learn" => cmd_learn(target, args.iter().any(|a| a == "--apply"), as_json),
         "agent" => cmd_agent(target, as_json),
+        "billing-audit" => cmd_billing_audit(target, as_json),
         "hybrid" => cmd_hybrid(target, as_json),
         "arsc" => cmd_arsc(target, as_json),
         "search" => {
@@ -174,6 +175,7 @@ fn print_usage() {
     );
     eprintln!("  dedex learn <status|evolve> [--apply] [--json]");
     eprintln!("  dedex agent <file.apk> [--json]");
+    eprintln!("  dedex billing-audit <file.apk|dex> [--json]");
     eprintln!("  dedex search <file.apk|dex> <pattern> [--fuzzy] [--json]");
     eprintln!("  dedex mcp");
 }
@@ -508,6 +510,80 @@ fn cmd_agent(target: &str, as_json: bool) -> ExitCode {
             ExitCode::from(3)
         }
     }
+}
+
+fn cmd_billing_audit(target: &str, as_json: bool) -> ExitCode {
+    let source = match ByteSource::from_file(Path::new(target)) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("Error opening '{target}': {e}");
+            return ExitCode::from(3);
+        }
+    };
+    let bytes = source.as_bytes();
+    let budget = BudgetConfig::default();
+    let mut manifest = None;
+    let mut dex_bufs: Vec<Vec<u8>> = Vec::new();
+    if let Ok(zip) = LenientZip::parse(bytes) {
+        manifest = zip
+            .find_entry("AndroidManifest.xml")
+            .and_then(|e| zip.read_entry(e, &budget).ok())
+            .and_then(|raw| decode_axml(&raw).ok())
+            .or_else(|| {
+                zip.find_entry("base/manifest/AndroidManifest.xml")
+                    .and_then(|e| zip.read_entry(e, &budget).ok())
+                    .and_then(|raw| decode_aab_manifest_proto(&raw).ok())
+            });
+        for entry in zip.dex_entries() {
+            if let Ok(raw) = zip.read_entry(entry, &budget) {
+                dex_bufs.push(raw);
+            }
+        }
+    } else {
+        dex_bufs.push(bytes.to_vec());
+    }
+    let parsed_dex: Vec<DexFile<'_>> = dex_bufs
+        .iter()
+        .filter_map(|b| DexFile::parse(b).ok())
+        .collect();
+    let dex_refs: Vec<&DexFile<'_>> = parsed_dex.iter().collect();
+    let report = analyze_billing_and_entitlements(manifest.as_ref(), &dex_refs, &budget);
+
+    if as_json {
+        if let Ok(json) = serde_json::to_string_pretty(&report) {
+            println!("{json}");
+        }
+    } else {
+        println!(
+            "Billing Permissions: BILLING={}, CHECK_LICENSE={}",
+            report.has_billing_permission, report.has_check_license_permission
+        );
+        println!("Detected SDKs: {:?}", report.billing_sdks_detected);
+        println!(
+            "Entitlement/Billing Symbols: {}",
+            report.entitlement_symbols.len()
+        );
+        for sym in &report.entitlement_symbols {
+            println!(
+                "  [{:?}] {}::{} {}",
+                sym.category, sym.class_desc, sym.method_name, sym.signature
+            );
+            for t in &sym.controlled_tests {
+                println!(
+                    "      seed={} -> return={} (steps={}, partial={})",
+                    t.seed, t.return_value, t.steps_executed, t.hit_unsupported
+                );
+            }
+        }
+        println!("Security Findings: {}", report.security_findings.len());
+        for f in &report.security_findings {
+            println!(
+                "  [{:?}] {} ({}): {}",
+                f.severity, f.title, f.rule_id, f.evidence
+            );
+        }
+    }
+    ExitCode::SUCCESS
 }
 
 fn cmd_hybrid(target: &str, as_json: bool) -> ExitCode {

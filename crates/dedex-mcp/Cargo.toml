@@ -13,6 +13,7 @@ dedex-native = { workspace = true }
 dedex-jni = { workspace = true }
 dedex-hybrid = { workspace = true }
 dedex-verify = { workspace = true }
+dedex-agent = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 

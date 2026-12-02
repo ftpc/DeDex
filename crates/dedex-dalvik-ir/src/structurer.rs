@@ -100,6 +100,15 @@ pub fn structure_ssa_regions(ssa: &SsaMethod, tries: &[TryItem]) -> StructuredRe
             _ => None,
         });
 
+        let last_switch = block.stmts.last().and_then(|s| match &s.kind {
+            SsaStmtKind::Switch {
+                expr,
+                cases,
+                default_block,
+            } => Some((*expr, cases.clone(), *default_block)),
+            _ => None,
+        });
+
         let region = if loop_headers.contains(&block.id) {
             let tail_id = loop_tails.get(&block.id).copied().unwrap_or(block.id);
             if tail_id == block.id {
@@ -127,6 +136,36 @@ pub fn structure_ssa_regions(ssa: &SsaMethod, tries: &[TryItem]) -> StructuredRe
             } else {
                 StructuredRegion::Block(block.stmts.clone())
             }
+        } else if let Some((expr, cases, default_block)) = last_switch {
+            let mut case_regions = Vec::with_capacity(cases.len());
+            for (val, bid) in cases {
+                let stmts = if pred_count.get(&bid).copied().unwrap_or(0) <= 1 {
+                    collect_linear_chain(ssa, bid, &pred_count, &mut visited)
+                } else {
+                    Vec::new()
+                };
+                case_regions.push((val, StructuredRegion::Block(stmts)));
+            }
+            let default = default_block.and_then(|db| {
+                if pred_count.get(&db).copied().unwrap_or(0) <= 1 {
+                    let stmts = collect_linear_chain(ssa, db, &pred_count, &mut visited);
+                    if stmts.is_empty() {
+                        None
+                    } else {
+                        Some(Box::new(StructuredRegion::Block(stmts)))
+                    }
+                } else {
+                    None
+                }
+            });
+            StructuredRegion::Seq(vec![
+                StructuredRegion::Block(non_branch_stmts(block)),
+                StructuredRegion::Switch {
+                    expr: format!("v{expr}"),
+                    cases: case_regions,
+                    default,
+                },
+            ])
         } else if let Some((cond_expr, target_b, fallthrough_b)) = last_cond {
             // Only inline branch targets that are not shared diamond merge points
             let target_is_merge = pred_count.get(&target_b).copied().unwrap_or(0) > 1;
@@ -283,7 +322,9 @@ fn non_branch_stmts(block: &SsaBlock) -> Vec<SsaStmt> {
         .filter(|s| {
             !matches!(
                 s.kind,
-                SsaStmtKind::CondBranch { .. } | SsaStmtKind::Goto { .. }
+                SsaStmtKind::CondBranch { .. }
+                    | SsaStmtKind::Switch { .. }
+                    | SsaStmtKind::Goto { .. }
             )
         })
         .cloned()
