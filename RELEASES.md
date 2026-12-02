@@ -11,6 +11,7 @@
 - **CLI, MCP, Agent, Plugin & Desktop IDE (`dedex-cli`, `dedex-mcp`, `dedex-agent`, `dedex-plugin`, `dedex-ui`):**
   - Added `dedex hybrid`, `dedex arsc`, `dedex decomp --out <dir>`, raw `.dex` support in `cmd_verify`, and JNI C signatures in `cmd_native`.
   - Added MCP `inputSchema` definitions, `dedex_emulate_decrypt` execution, DEX string/CVE playbook rules (`dedex-agent`), and `RaaBridge` DEX caching (`dedex-plugin`).
+  - Added `dedex billing-audit` CLI command, `dedex_analyze_billing` MCP tool, and `dedex-agent::billing_audit` + `dedex-ui` Security tab view to analyze APK subscription, billing, license verification, and entitlement mechanisms and observe their behavior under controlled sandboxed micro-emulation (`seed=0`/`seed=1`).
   - Added non-blocking background APK loading, Visual CFG graph painter, DEX string fuzzy search, clickable JNI Xrefs, Interactive Micro-Emulator (`F6`), ProGuard retracing, Plugin Marketplace (`JD-GUI`, `Apktool`, `JADX`, `ADB`, `Uber APK Signer`), and integrated Apktool decode → in-IDE edit/save (`Ctrl+S`) → rebuild → Uber APK Signer (debug or custom keystore) → ADB install pipeline in `dedex-ui`.
   - Upgraded `dedex-dalvik-ir` with backward use-site type constraints, `Phi` subtype unification, multi-block `IfElse` chain collection, populated `TryCatch` catch-handler bodies, structured `Switch` region emission, `implements` emission in `recompilable.rs`, `class_annotation_types` in `dedex-dex`, and `ADRP`/`B.cond`/`BLR`/x86 length decoding in `dedex-native`.
 

@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use dedex_agent::cve_scan::scan_rodata_advisories;
 use dedex_agent::playbook::{run_security_playbook, AuditFinding};
+use dedex_agent::{analyze_billing_and_entitlements, BillingEntitlementReport};
 use dedex_container::{
     decode_aab_manifest_proto, decode_axml, inspect_signatures, LenientZip, ManifestSummary,
     SignatureReport,
@@ -181,6 +182,7 @@ struct LoadedPackagePayload {
     signatures: Option<SignatureReport>,
     hybrid: HybridReport,
     findings: Vec<AuditFinding>,
+    billing_report: BillingEntitlementReport,
     jni_xrefs: Vec<JniXref>,
     classes: Vec<String>,
     archive_files: Vec<String>,
@@ -317,6 +319,7 @@ pub struct DedexApp {
     signatures: Option<SignatureReport>,
     hybrid: HybridReport,
     findings: Vec<AuditFinding>,
+    billing_report: BillingEntitlementReport,
     jni_xrefs: Vec<JniXref>,
     classes: Vec<String>,
     archive_files: Vec<String>,
@@ -382,6 +385,7 @@ impl Default for DedexApp {
             signatures: None,
             hybrid: HybridReport::default(),
             findings: Vec::new(),
+            billing_report: BillingEntitlementReport::default(),
             jni_xrefs: Vec::new(),
             classes: Vec::new(),
             archive_files: Vec::new(),
@@ -603,7 +607,10 @@ impl DedexApp {
                 parsed_libs.iter().map(|(n, e)| (n.as_str(), e)).collect();
 
             let jni_xrefs = resolve_jni_xrefs(&dex_refs, &lib_refs);
+            let billing_report =
+                analyze_billing_and_entitlements(manifest.as_ref(), &dex_refs, &budget);
             let mut findings = run_security_playbook(manifest.as_ref(), &observed_strings);
+            findings.extend(billing_report.security_findings.clone());
             for (lib_name, elf) in &parsed_libs {
                 if let Some(ro) = elf.section_bytes(".rodata") {
                     findings.extend(scan_rodata_advisories(lib_name, ro));
@@ -619,6 +626,7 @@ impl DedexApp {
                 signatures,
                 hybrid,
                 findings,
+                billing_report,
                 jni_xrefs,
                 classes,
                 archive_files,
@@ -2091,6 +2099,49 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
                 }
             }
             RightTab::SecurityAudit => {
+                ui.strong("💳 Billing, License & Entitlement Audit");
+                ui.small(format!(
+                    "Permissions: BILLING={} | CHECK_LICENSE={} | SDKs: {}",
+                    self.billing_report.has_billing_permission,
+                    self.billing_report.has_check_license_permission,
+                    if self.billing_report.billing_sdks_detected.is_empty() {
+                        "None".to_string()
+                    } else {
+                        self.billing_report.billing_sdks_detected.join(", ")
+                    }
+                ));
+                let mut jump_cls: Option<String> = None;
+                if !self.billing_report.entitlement_symbols.is_empty() {
+                    ui.collapsing(
+                        format!(
+                            "Entitlement / Billing Symbols ({})",
+                            self.billing_report.entitlement_symbols.len()
+                        ),
+                        |ui| {
+                            for sym in &self.billing_report.entitlement_symbols {
+                                if ui
+                                    .link(format!(
+                                        "[{:?}] {}::{}",
+                                        sym.category, sym.class_desc, sym.method_name
+                                    ))
+                                    .clicked()
+                                {
+                                    jump_cls = Some(sym.class_desc.clone());
+                                }
+                                for t in &sym.controlled_tests {
+                                    ui.small(format!(
+                                        "   seed={} -> {} (steps={}, partial={})",
+                                        t.seed, t.return_value, t.steps_executed, t.hit_unsupported
+                                    ));
+                                }
+                            }
+                        },
+                    );
+                }
+                if let Some(cls_desc) = jump_cls {
+                    self.select_class(&cls_desc);
+                }
+                ui.separator();
                 for f in &self.findings {
                     ui.strong(format!("[{:?}] {} ({})", f.severity, f.title, f.rule_id));
                     ui.label(&f.evidence);
@@ -2131,6 +2182,7 @@ impl eframe::App for DedexApp {
                     self.signatures = payload.signatures;
                     self.hybrid = payload.hybrid;
                     self.findings = payload.findings;
+                    self.billing_report = payload.billing_report;
                     self.jni_xrefs = payload.jni_xrefs;
                     self.classes = payload.classes;
                     self.archive_files = payload.archive_files;
