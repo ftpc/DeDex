@@ -191,6 +191,26 @@ struct LoadedPackagePayload {
     project_tree: FileTreeNode,
 }
 
+fn collect_dir_files(dir: &Path, out: &mut Vec<String>, depth: u8) {
+    if depth > 6 || out.len() >= 5_000 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= 5_000 {
+            break;
+        }
+        let p = entry.path();
+        if p.is_dir() {
+            collect_dir_files(&p, out, depth + 1);
+        } else if p.is_file() {
+            out.push(p.to_string_lossy().replace('\\', "/"));
+        }
+    }
+}
+
 fn render_visual_cfg(ui: &mut egui::Ui, dot: &str, dark_mode: bool) {
     let mut nodes: Vec<(usize, String)> = Vec::new();
     let mut edges: Vec<(usize, usize)> = Vec::new();
@@ -764,7 +784,10 @@ impl DedexApp {
             return;
         }
 
-        let content = if file_path.ends_with("AndroidManifest.xml") {
+        let content = if file_path.starts_with("dedex_out") && Path::new(file_path).is_file() {
+            std::fs::read_to_string(file_path)
+                .unwrap_or_else(|e| format!("// Failed to read '{file_path}': {e}\n"))
+        } else if file_path.ends_with("AndroidManifest.xml") {
             if let Some(mf) = &self.manifest {
                 mf.xml_text.clone()
             } else {
@@ -1166,6 +1189,36 @@ impl DedexApp {
         );
     }
 
+    fn load_decoded_apktool_folder(&mut self) {
+        let p = self.path_input.trim().trim_matches('"').to_string();
+        let stem = Path::new(&p)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("app");
+        let safe_stem: String = stem
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        let dir = format!("dedex_out/{safe_stem}_apktool");
+        if !Path::new(&dir).is_dir() {
+            self.status_msg = format!(
+                "Decoded folder '{dir}' not found. Select Apktool and click Decompile All first."
+            );
+            return;
+        }
+        let mut files = Vec::new();
+        collect_dir_files(Path::new(&dir), &mut files, 0);
+        self.archive_files = files;
+        self.project_tree = FileTreeNode::from_paths(&self.archive_files);
+        self.tree_epoch = self.tree_epoch.wrapping_add(1);
+        self.left_tab = LeftTab::ProjectExplorer;
+        self.show_left_panel = true;
+        self.status_msg = format!(
+            "Loaded {} editable files from '{dir}' into Project Explorer.",
+            self.archive_files.len()
+        );
+    }
+
     fn rebuild_and_sign_apktool(&mut self) {
         let p = self.path_input.trim().trim_matches('"').to_string();
         let stem = Path::new(&p)
@@ -1451,8 +1504,20 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
                 }
             }
             EditorTabContent::NativeOrFile {
-                code, is_native_so, ..
+                archive_path,
+                code,
+                is_native_so,
             } => {
+                if !*is_native_so
+                    && archive_path.starts_with("dedex_out")
+                    && Path::new(archive_path).is_file()
+                {
+                    match std::fs::write(archive_path, code) {
+                        Ok(()) => self.status_msg = format!("Saved edits to {archive_path}"),
+                        Err(e) => self.status_msg = format!("Save error ({archive_path}): {e}"),
+                    }
+                    return;
+                }
                 let ext = if *is_native_so { "c" } else { "txt" };
                 let stem = sanitize_c_identifier(&tab.short_name);
                 let out_file = out_dir.join(format!("{stem}.{ext}"));
@@ -2399,6 +2464,10 @@ impl eframe::App for DedexApp {
                         self.run_uber_apk_signer();
                         ui.close_menu();
                     }
+                    if ui.button("📂 Load Decoded Apktool Folder").clicked() {
+                        self.load_decoded_apktool_folder();
+                        ui.close_menu();
+                    }
                     if ui.button("📦 Rebuild & Sign APK (Apktool)").clicked() {
                         self.rebuild_and_sign_apktool();
                         ui.close_menu();
@@ -2904,10 +2973,24 @@ impl eframe::App for DedexApp {
                             }
                         });
                         ui.separator();
-                        egui::ScrollArea::vertical().show(ui, |ui| {
-                            let job = highlight_code(code, dark_mode);
-                            ui.label(job);
-                        });
+                        if !*is_native_so
+                            && archive_path.starts_with("dedex_out")
+                            && Path::new(archive_path).is_file()
+                        {
+                            egui::ScrollArea::vertical().show(ui, |ui| {
+                                ui.add_sized(
+                                    ui.available_size(),
+                                    egui::TextEdit::multiline(code)
+                                        .font(egui::TextStyle::Monospace)
+                                        .code_editor(),
+                                );
+                            });
+                        } else {
+                            egui::ScrollArea::vertical().show(ui, |ui| {
+                                let job = highlight_code(code, dark_mode);
+                                ui.label(job);
+                            });
+                        }
                     }
                 }
             } else {

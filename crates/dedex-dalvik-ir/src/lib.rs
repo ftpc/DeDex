@@ -112,4 +112,57 @@ mod tests {
             Some("Ljava/lang/StringBuilder;")
         );
     }
+
+    #[test]
+    fn test_try_catch_populates_catch_body() {
+        let ssa = SsaMethod {
+            blocks: vec![
+                SsaBlock {
+                    id: 0,
+                    start_offset: 0,
+                    stmts: vec![SsaStmt {
+                        offset: 0,
+                        kind: SsaStmtKind::Return(None),
+                    }],
+                    succs: Vec::new(),
+                },
+                SsaBlock {
+                    id: 1,
+                    start_offset: 4,
+                    stmts: vec![
+                        SsaStmt {
+                            offset: 4,
+                            kind: SsaStmtKind::Assign {
+                                dst: 0,
+                                rhs: SsaRhs::CaughtException,
+                            },
+                        },
+                        SsaStmt {
+                            offset: 5,
+                            kind: SsaStmtKind::Return(None),
+                        },
+                    ],
+                    succs: Vec::new(),
+                },
+            ],
+            var_count: 1,
+        };
+        let tries = [dedex_dex::TryItem {
+            start_addr: 0,
+            insn_count: 4,
+            handler_off: 0,
+        }];
+        let region = structure_ssa_regions(&ssa, &tries);
+        let catch_len = match region {
+            StructuredRegion::Seq(items) if items.len() == 1 => match &items[0] {
+                StructuredRegion::TryCatch { catch_blocks, .. } => match &catch_blocks[0].1 {
+                    StructuredRegion::Block(catch_stmts) => Some(catch_stmts.len()),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        };
+        assert_eq!(catch_len, Some(2));
+    }
 }

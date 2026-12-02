@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use dedex_dex::TryItem;
 use serde::{Deserialize, Serialize};
 
-use crate::ssa::{SsaBlock, SsaMethod, SsaStmt, SsaStmtKind};
+use crate::ssa::{SsaBlock, SsaMethod, SsaRhs, SsaStmt, SsaStmtKind};
 
 /// High-level structured control-flow region for Tier 1 AST emission.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -165,17 +165,24 @@ pub fn structure_ssa_regions(ssa: &SsaMethod, tries: &[TryItem]) -> StructuredRe
             (Some((cur_start, buf)), Some(t_start)) if *cur_start == t_start => {
                 buf.push(region);
             }
-            (Some((_, buf)), new_try) => {
+            (Some((cur_start, buf)), new_try) => {
                 let flushed = std::mem::take(buf);
+                let try_end = tries
+                    .iter()
+                    .find(|t| t.start_addr == *cur_start)
+                    .map(|t| t.start_addr.saturating_add(t.insn_count as u32))
+                    .unwrap_or(0);
+                let (catch_stmts, consumed_cur) =
+                    collect_catch_handler(ssa, idx, try_end, &pred_count, &mut visited);
                 regions.push(StructuredRegion::TryCatch {
                     try_body: Box::new(StructuredRegion::Seq(flushed)),
                     catch_blocks: vec![(
                         "Throwable".to_string(),
-                        StructuredRegion::Block(Vec::new()),
+                        StructuredRegion::Block(catch_stmts),
                     )],
                 });
                 pending_try = new_try.map(|ts| (ts, vec![region.clone()]));
-                if new_try.is_none() {
+                if new_try.is_none() && !consumed_cur {
                     regions.push(region);
                 }
             }
@@ -190,14 +197,54 @@ pub fn structure_ssa_regions(ssa: &SsaMethod, tries: &[TryItem]) -> StructuredRe
         idx += 1;
     }
 
-    if let Some((_, buf)) = pending_try {
+    if let Some((cur_start, buf)) = pending_try {
+        let try_end = tries
+            .iter()
+            .find(|t| t.start_addr == cur_start)
+            .map(|t| t.start_addr.saturating_add(t.insn_count as u32))
+            .unwrap_or(0);
+        let (catch_stmts, _) =
+            collect_catch_handler(ssa, ssa.blocks.len(), try_end, &pred_count, &mut visited);
         regions.push(StructuredRegion::TryCatch {
             try_body: Box::new(StructuredRegion::Seq(buf)),
-            catch_blocks: vec![("Throwable".to_string(), StructuredRegion::Block(Vec::new()))],
+            catch_blocks: vec![(
+                "Throwable".to_string(),
+                StructuredRegion::Block(catch_stmts),
+            )],
         });
     }
 
     StructuredRegion::Seq(regions)
+}
+
+fn collect_catch_handler(
+    ssa: &SsaMethod,
+    search_from: usize,
+    try_end: u32,
+    pred_count: &HashMap<usize, usize>,
+    visited: &mut HashSet<usize>,
+) -> (Vec<SsaStmt>, bool) {
+    for b in ssa.blocks.iter().skip(search_from.min(ssa.blocks.len())) {
+        let is_cur = b.id == search_from;
+        if b.start_offset >= try_end
+            && (is_cur || !visited.contains(&b.id))
+            && b.stmts.first().is_some_and(|s| {
+                matches!(
+                    s.kind,
+                    SsaStmtKind::Assign {
+                        rhs: SsaRhs::CaughtException,
+                        ..
+                    }
+                )
+            })
+        {
+            if is_cur {
+                visited.remove(&b.id);
+            }
+            return (collect_linear_chain(ssa, b.id, pred_count, visited), is_cur);
+        }
+    }
+    (Vec::new(), false)
 }
 
 fn collect_linear_chain(
