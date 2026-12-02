@@ -1088,7 +1088,7 @@ impl DedexApp {
 
     fn download_marketplace_tool(&mut self, tool: MarketplaceTool) {
         let dest_dir = format!("dedex_tools\\{}", tool.id);
-        let timeout_secs = if tool.id == "fission" { 360 } else { 180 };
+        let timeout_secs = if tool.id == "fission" { 900 } else { 180 };
         self.tool_downloads.insert(
             tool.id.to_string(),
             ToolDownloadState {
@@ -1127,9 +1127,29 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
 
         let build_fission = if tool.id == "fission" {
             format!(
-                "Write-Output 'DEDEX_PROGRESS:88|Building Fission release binary (cargo)...'; \
+                "Write-Output 'DEDEX_PROGRESS:88|Building Fission CLI (cargo)...'; \
+                 $cargo = (Get-Command cargo -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source); \
+                 if (-not $cargo) {{ $cargo = Join-Path $env:USERPROFILE '.cargo\\bin\\cargo.exe' }}; \
                  $toml = Get-ChildItem '{dest_dir}' -Recurse -Filter 'Cargo.toml' | Sort-Object {{ $_.FullName.Length }} | Select-Object -First 1 -ExpandProperty FullName; \
-                 if ($toml) {{ cargo build --release --manifest-path $toml }};"
+                 if ($toml -and (Test-Path $cargo)) {{ \
+                   $step = 88; \
+                   & $cargo build --release -p fission-cli --manifest-path $toml 2>&1 | ForEach-Object {{ \
+                     $ln = $_.ToString(); \
+                     if ($ln -match 'Compiling\\s+([^\\s]+)') {{ \
+                       if ($step -lt 99) {{ $step++ }}; \
+                       Write-Output ('DEDEX_PROGRESS:' + $step + '|Building Fission: ' + $Matches[1]) \
+                     }} \
+                   }}; \
+                   if ($LASTEXITCODE -ne 0) {{ \
+                     & $cargo build --release --bins --manifest-path $toml 2>&1 | ForEach-Object {{ \
+                       $ln = $_.ToString(); \
+                       if ($ln -match 'Compiling\\s+([^\\s]+)') {{ \
+                         if ($step -lt 99) {{ $step++ }}; \
+                         Write-Output ('DEDEX_PROGRESS:' + $step + '|Building Fission: ' + $Matches[1]) \
+                       }} \
+                     }}; \
+                   }} \
+                 }};"
             )
         } else {
             String::new()
@@ -1143,10 +1163,13 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
                  {dl_fn} \
                  New-Item -ItemType Directory -Force -Path '{dest_dir}' | Out-Null; \
                  $outZip = Join-Path '{dest_dir}' '{id}.zip'; \
-                 if (-not (Test-Path $outZip)) {{ Download-WithProgress '{zip_url}' $outZip {dl_max} }}; \
-                 Write-Output 'DEDEX_PROGRESS:82|Extracting archive...'; \
-                 tar -xf $outZip -C '{dest_dir}'; \
-                 Remove-Item $outZip -Force -ErrorAction SilentlyContinue; \
+                 $existingToml = Get-ChildItem '{dest_dir}' -Recurse -Filter 'Cargo.toml' -ErrorAction SilentlyContinue | Select-Object -First 1; \
+                 if (-not $existingToml) {{ \
+                   if (-not (Test-Path $outZip)) {{ Download-WithProgress '{zip_url}' $outZip {dl_max} }}; \
+                   Write-Output 'DEDEX_PROGRESS:82|Extracting archive...'; \
+                   tar -xf $outZip -C '{dest_dir}'; \
+                   Remove-Item $outZip -Force -ErrorAction SilentlyContinue; \
+                 }}; \
                  {build_fission} \
                  Write-Output 'DEDEX_PROGRESS:100|Completed'; \
                  Write-Output 'Installed {name} into {dest_dir}'",
