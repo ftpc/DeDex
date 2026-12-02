@@ -44,18 +44,6 @@ pub const MARKETPLACE_TOOLS: &[MarketplaceTool] = &[
         is_decompiler: true,
     },
     MarketplaceTool {
-        id: "fission",
-        name: "Fission",
-        category: "Native SLEIGH Decompiler",
-        description:
-            "Rust-native SLEIGH/P-code binary analysis and native source reconstruction workspace.",
-        url: "https://github.com/cingxcong/Fission",
-        github_repo: None,
-        asset_ext: ".zip",
-        direct_zip_url: Some("https://github.com/cingxcong/Fission/archive/refs/heads/main.zip"),
-        is_decompiler: true,
-    },
-    MarketplaceTool {
         id: "apktool",
         name: "Apktool",
         category: "APK Resource & Smali",
@@ -128,36 +116,11 @@ fn has_runnable_artifact(dir: &Path, depth: u8) -> bool {
     false
 }
 
-fn has_release_exe(dir: &Path, depth: u8) -> bool {
-    if depth > 5 {
-        return false;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if p.is_dir() {
-            if has_release_exe(&p, depth + 1) {
-                return true;
-            }
-        } else if p.extension().and_then(|e| e.to_str()) == Some("exe")
-            && p.to_string_lossy().to_ascii_lowercase().contains("release")
-        {
-            return true;
-        }
-    }
-    false
-}
-
 /// Returns true if a Marketplace tool has been extracted/built in `dedex_tools/<id>/`.
 pub fn is_tool_installed(id: &str) -> bool {
     let tool_dir = Path::new("dedex_tools").join(id);
     if !tool_dir.exists() {
         return false;
-    }
-    if id == "fission" {
-        return has_release_exe(&tool_dir, 0);
     }
     has_runnable_artifact(&tool_dir, 0)
 }
@@ -354,7 +317,6 @@ pub fn show_dialog(
                                 let installed = !is_downloading && is_tool_installed(tool.id);
                                 let badge_col = match tool.id {
                                     "jd-gui" | "jadx" => egui::Color32::from_rgb(56, 139, 253),
-                                    "fission" => egui::Color32::from_rgb(163, 113, 247),
                                     "apktool" => egui::Color32::from_rgb(45, 180, 190),
                                     "adb" => egui::Color32::from_rgb(63, 185, 80),
                                     _ => egui::Color32::from_rgb(210, 153, 34),
