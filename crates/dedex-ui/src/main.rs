@@ -38,8 +38,8 @@ use dedex_verify::{
     MethodReverifyResult,
 };
 use dialogs::{
-    installed_decompilers, show_dialog, ActiveDialog, MarketplaceAction, MarketplaceTool,
-    ToolDownloadState,
+    installed_decompilers, show_dialog, ActiveDialog, KeystoreConfig, MarketplaceAction,
+    MarketplaceTool, ToolDownloadState,
 };
 use eframe::egui;
 use project::{
@@ -351,6 +351,7 @@ pub struct DedexApp {
     icon_tex: Option<egui::TextureHandle>,
     proguard_map: Option<ProguardMapping>,
     adb_path: String,
+    keystore: KeystoreConfig,
     active_decompiler: String,
     console: ConsolePanelState,
     bg_tx: mpsc::Sender<(String, String)>,
@@ -415,6 +416,7 @@ impl Default for DedexApp {
             icon_tex: None,
             proguard_map: None,
             adb_path: "adb".to_string(),
+            keystore: KeystoreConfig::default(),
             active_decompiler: "DeDex".to_string(),
             console: ConsolePanelState::default(),
             bg_tx,
@@ -1169,17 +1171,36 @@ impl DedexApp {
         }
     }
 
+    fn signer_extra_args(&self) -> String {
+        let ks = self.keystore.path.trim().trim_matches('"');
+        if ks.is_empty() {
+            return String::new();
+        }
+        let mut extra = format!(" --ks '{ks}'");
+        if !self.keystore.alias.trim().is_empty() {
+            extra.push_str(&format!(" --ksAlias '{}'", self.keystore.alias.trim()));
+        }
+        if !self.keystore.ks_pass.is_empty() {
+            extra.push_str(&format!(" --ksPass '{}'", self.keystore.ks_pass));
+        }
+        if !self.keystore.key_pass.is_empty() {
+            extra.push_str(&format!(" --keyPass '{}'", self.keystore.key_pass));
+        }
+        extra
+    }
+
     fn run_uber_apk_signer(&mut self) {
         let apk = self.path_input.trim().trim_matches('"').to_string();
         if apk.is_empty() || !apk.to_ascii_lowercase().ends_with(".apk") {
             self.status_msg = "Open or enter a valid .apk path to sign.".to_string();
             return;
         }
+        let extra = self.signer_extra_args();
         let ps = format!(
             "$jar = Get-ChildItem 'dedex_tools\\uber-apk-signer' -Recurse -Filter '*.jar' -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName; \
              if (-not $jar) {{ throw 'Uber APK Signer not installed. Download it from Plugins -> Marketplace.' }}; \
              New-Item -ItemType Directory -Force -Path 'dedex_out\\signed' | Out-Null; \
-             & java -jar $jar -a '{apk}' -o 'dedex_out\\signed'"
+             & java -jar $jar -a '{apk}' -o 'dedex_out\\signed'{extra}"
         );
         self.spawn_bg_command(
             "Sign APK (Uber APK Signer)",
@@ -1236,6 +1257,7 @@ impl DedexApp {
             );
             return;
         }
+        let extra = self.signer_extra_args();
         let ps = format!(
             "$apktool = Get-ChildItem 'dedex_tools\\apktool' -Recurse -Filter '*.jar' -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName; \
              if (-not $apktool) {{ throw 'Apktool not installed. Download it from Plugins -> Marketplace.' }}; \
@@ -1244,7 +1266,7 @@ impl DedexApp {
              & java -jar $apktool b '{apktool_dir}' -o $unsigned; \
              if ($LASTEXITCODE -ne 0) {{ throw ('Apktool rebuild failed with exit code ' + $LASTEXITCODE) }}; \
              $signer = Get-ChildItem 'dedex_tools\\uber-apk-signer' -Recurse -Filter '*.jar' -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName; \
-             if ($signer) {{ & java -jar $signer -a $unsigned -o 'dedex_out\\signed' }} else {{ Write-Output ('Rebuilt unsigned APK (install Uber APK Signer to auto-sign): ' + $unsigned) }}"
+             if ($signer) {{ & java -jar $signer -a $unsigned -o 'dedex_out\\signed'{extra} }} else {{ Write-Output ('Rebuilt unsigned APK (install Uber APK Signer to auto-sign): ' + $unsigned) }}"
         );
         self.spawn_bg_command(
             "Rebuild & Sign APK (Apktool + Uber Signer)",
@@ -3012,6 +3034,7 @@ impl eframe::App for DedexApp {
             &mut self.max_blocks,
             &mut self.dark_mode,
             &mut self.adb_path,
+            &mut self.keystore,
             &mut self.active_decompiler,
             &self.tool_downloads,
             &mut self.status_msg,

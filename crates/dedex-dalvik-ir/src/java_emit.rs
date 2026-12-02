@@ -234,6 +234,9 @@ fn emit_stmt(
                 out.push_str(&format!("{pad}goto B{target_block};\n"));
             }
         }
+        SsaStmtKind::Switch { expr, .. } => {
+            out.push_str(&format!("{pad}// switch (v{expr})\n"));
+        }
         SsaStmtKind::Return(Some(v)) => out.push_str(&format!("{pad}return v{v};\n")),
         SsaStmtKind::Return(None) => out.push_str(&format!("{pad}return;\n")),
         SsaStmtKind::Throw(v) => out.push_str(&format!("{pad}throw v{v};\n")),

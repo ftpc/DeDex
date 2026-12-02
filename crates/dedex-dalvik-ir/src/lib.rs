@@ -165,4 +165,63 @@ mod tests {
         };
         assert_eq!(catch_len, Some(2));
     }
+
+    #[test]
+    fn test_switch_structurer_and_java_emit() {
+        let ssa = SsaMethod {
+            blocks: vec![
+                SsaBlock {
+                    id: 0,
+                    start_offset: 0,
+                    stmts: vec![SsaStmt {
+                        offset: 0,
+                        kind: SsaStmtKind::Switch {
+                            expr: 0,
+                            cases: vec![(1, 1), (2, 2)],
+                            default_block: Some(3),
+                        },
+                    }],
+                    succs: vec![3, 1, 2],
+                },
+                SsaBlock {
+                    id: 1,
+                    start_offset: 3,
+                    stmts: vec![SsaStmt {
+                        offset: 3,
+                        kind: SsaStmtKind::Return(None),
+                    }],
+                    succs: Vec::new(),
+                },
+                SsaBlock {
+                    id: 2,
+                    start_offset: 4,
+                    stmts: vec![SsaStmt {
+                        offset: 4,
+                        kind: SsaStmtKind::Return(None),
+                    }],
+                    succs: Vec::new(),
+                },
+                SsaBlock {
+                    id: 3,
+                    start_offset: 5,
+                    stmts: vec![SsaStmt {
+                        offset: 5,
+                        kind: SsaStmtKind::Return(None),
+                    }],
+                    succs: Vec::new(),
+                },
+            ],
+            var_count: 1,
+        };
+        let java = crate::java_emit::emit_java_from_ssa(
+            "void testSwitch(int p0)",
+            &ssa,
+            &Default::default(),
+            dedex_core::Tier::Tier1Structured,
+        );
+        assert!(java.contains("switch (v0)"));
+        assert!(java.contains("case 1:"));
+        assert!(java.contains("case 2:"));
+        assert!(java.contains("default:"));
+    }
 }

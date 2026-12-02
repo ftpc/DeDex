@@ -6,7 +6,7 @@ use dedex_dex::{CodeItem, DexFile, EncodedMethod};
 use serde::{Deserialize, Serialize};
 
 use crate::cfg::ControlFlowGraph;
-use crate::decoder::{CmpOp, InsnKind, InvokeKind};
+use crate::decoder::{parse_switch_targets, CmpOp, InsnKind, InvokeKind};
 
 /// SSA value identifier.
 pub type SsaId = u32;
@@ -69,6 +69,11 @@ pub enum SsaStmtKind {
         rhs: Option<SsaId>,
         target_block: usize,
         fallthrough_block: usize,
+    },
+    Switch {
+        expr: SsaId,
+        cases: Vec<(i32, usize)>,
+        default_block: Option<usize>,
     },
     Goto {
         target_block: usize,
@@ -186,6 +191,8 @@ pub fn lift_to_ssa_with_params(
     method: Option<&EncodedMethod>,
 ) -> SsaMethod {
     let mut next_id: u32 = 0;
+    let offset_to_block: HashMap<u32, usize> =
+        cfg.blocks.iter().map(|b| (b.start_offset, b.id)).collect();
     let mut exit_maps: Vec<Option<HashMap<u16, SsaId>>> = vec![None; cfg.blocks.len()];
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); cfg.blocks.len()];
     for b in &cfg.blocks {
@@ -704,7 +711,33 @@ pub fn lift_to_ssa_with_params(
                         },
                     });
                 }
-                InsnKind::Switch { .. } | InsnKind::Unknown { .. } => {
+                InsnKind::Switch {
+                    reg,
+                    payload_off,
+                    sparse,
+                } => {
+                    let expr = read_var(*reg, &mut reg_map, &mut next_id);
+                    let mut cases = Vec::new();
+                    if let Some(ci) = code_item {
+                        for (key, tgt_pc) in
+                            parse_switch_targets(&ci.insns, off, *payload_off, *sparse)
+                        {
+                            if let Some(&bid) = offset_to_block.get(&tgt_pc) {
+                                cases.push((key, bid));
+                            }
+                        }
+                    }
+                    let default_block = block.succs.first().copied();
+                    stmts.push(SsaStmt {
+                        offset: off,
+                        kind: SsaStmtKind::Switch {
+                            expr,
+                            cases,
+                            default_block,
+                        },
+                    });
+                }
+                InsnKind::Unknown { .. } => {
                     stmts.push(SsaStmt {
                         offset: off,
                         kind: SsaStmtKind::RawComment(format!("{} @ {off:#x}", insn.mnemonic)),

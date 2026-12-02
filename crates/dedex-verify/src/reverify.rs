@@ -129,6 +129,7 @@ impl SsaInterpreter {
                     | SsaStmtKind::InvokeCustomVoid { .. }
                     | SsaStmtKind::FieldPut { .. }
                     | SsaStmtKind::ArrayPut { .. }
+                    | SsaStmtKind::Switch { .. }
                     | SsaStmtKind::Throw(_) => return Ok((None, true)),
                     SsaStmtKind::Monitor { .. } | SsaStmtKind::RawComment(_) => {}
                 }
