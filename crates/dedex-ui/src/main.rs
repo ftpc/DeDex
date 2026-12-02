@@ -6,6 +6,7 @@ mod project;
 mod syntax;
 mod terminal;
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -127,6 +128,45 @@ impl OpenClassTab {
     }
 }
 
+/// Hierarchical folder/file tree node for VS Code / Eclipse-style Project Explorer.
+#[derive(Debug, Clone, Default)]
+struct FileTreeNode {
+    folders: BTreeMap<String, FileTreeNode>,
+    files: Vec<(String, String)>,
+}
+
+impl FileTreeNode {
+    fn from_paths(paths: &[String]) -> Self {
+        let mut root = Self::default();
+        for full_path in paths {
+            let parts: Vec<&str> = full_path
+                .split(['/', '\\'])
+                .filter(|s| !s.is_empty())
+                .collect();
+            if parts.is_empty() {
+                continue;
+            }
+            let mut cur = &mut root;
+            for dir in &parts[..parts.len() - 1] {
+                cur = cur.folders.entry((*dir).to_string()).or_default();
+            }
+            if let Some(file_name) = parts.last() {
+                cur.files
+                    .push(((*file_name).to_string(), full_path.clone()));
+            }
+        }
+        root.sort_files_recursive();
+        root
+    }
+
+    fn sort_files_recursive(&mut self) {
+        self.files.sort_by(|a, b| a.0.cmp(&b.0));
+        for child in self.folders.values_mut() {
+            child.sort_files_recursive();
+        }
+    }
+}
+
 /// Synchronized IDE workspace model.
 pub struct DedexApp {
     path_input: String,
@@ -139,6 +179,9 @@ pub struct DedexApp {
     jni_xrefs: Vec<JniXref>,
     classes: Vec<String>,
     archive_files: Vec<String>,
+    project_tree: FileTreeNode,
+    tree_epoch: u64,
+    tree_default_open: bool,
     symbol_index: SymbolIndex,
     selected_class: Option<String>,
     open_tabs: Vec<OpenClassTab>,
@@ -186,6 +229,9 @@ impl Default for DedexApp {
             jni_xrefs: Vec::new(),
             classes: Vec::new(),
             archive_files: Vec::new(),
+            project_tree: FileTreeNode::default(),
+            tree_epoch: 0,
+            tree_default_open: false,
             symbol_index: SymbolIndex::new(),
             selected_class: None,
             open_tabs: Vec::new(),
@@ -233,6 +279,7 @@ impl DedexApp {
         self.loaded_archive_raw = None;
         self.classes.clear();
         self.archive_files.clear();
+        self.project_tree = FileTreeNode::default();
         self.symbol_index = SymbolIndex::new();
         self.selected_class = None;
         self.open_tabs.clear();
@@ -360,6 +407,9 @@ impl DedexApp {
         drop(lib_refs);
         drop(parsed_libs);
         self.loaded_so_buffers = lib_buffers;
+        self.project_tree = FileTreeNode::from_paths(&self.archive_files);
+        self.tree_epoch = self.tree_epoch.wrapping_add(1);
+        self.tree_default_open = false;
 
         self.status_msg = format!(
             "Loaded {:?}: {} classes, {} files, {} JNI xrefs, {} security findings",
@@ -1161,8 +1211,35 @@ impl DedexApp {
         let mut clicked_archive: Option<String> = None;
         match self.left_tab {
             LeftTab::ProjectExplorer => {
-                egui::ScrollArea::vertical().show(ui, |ui| {
+                if !self.archive_files.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.strong(format!("Files ({})", self.archive_files.len()));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .small_button("⊟ Collapse")
+                                .on_hover_text("Collapse all folders")
+                                .clicked()
+                            {
+                                self.tree_default_open = false;
+                                self.tree_epoch = self.tree_epoch.wrapping_add(1);
+                            }
+                            if ui
+                                .small_button("⊞ Expand")
+                                .on_hover_text("Expand all folders")
+                                .clicked()
+                            {
+                                self.tree_default_open = true;
+                                self.tree_epoch = self.tree_epoch.wrapping_add(1);
+                            }
+                        });
+                    });
+                    ui.separator();
+                }
+                let active_desc = self.active_tab().map(|t| t.descriptor.clone());
+                egui::ScrollArea::both().show(ui, |ui| {
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                     if self.archive_files.is_empty() {
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                         ui.label("No package loaded.");
                         ui.add_space(6.0);
                         if ui.button("📂 Open APK / AAB / DEX...").clicked() {
@@ -1173,28 +1250,15 @@ impl DedexApp {
                             "Or drag & drop an .apk, .aab, .dex, or .so file onto this window.",
                         );
                     } else {
-                        ui.strong(format!(
-                            "Package Files ({}) — click to open:",
-                            self.archive_files.len()
-                        ));
-                        for f in self.archive_files.iter().take(400) {
-                            let icon = if f.ends_with(".so") {
-                                "⚙"
-                            } else if f.ends_with(".dex") {
-                                "📦"
-                            } else {
-                                "📄"
-                            };
-                            let selected = self
-                                .active_tab()
-                                .is_some_and(|t| t.descriptor == f.as_str());
-                            if ui
-                                .selectable_label(selected, format!("{icon} {f}"))
-                                .clicked()
-                            {
-                                clicked_archive = Some(f.clone());
-                            }
-                        }
+                        render_file_tree_node(
+                            ui,
+                            &self.project_tree,
+                            "root",
+                            self.tree_epoch,
+                            self.tree_default_open,
+                            active_desc.as_deref(),
+                            &mut clicked_archive,
+                        );
                     }
                 });
             }
@@ -2080,6 +2144,54 @@ impl eframe::App for DedexApp {
             &mut self.status_msg,
             self.icon_tex.as_ref(),
         );
+    }
+}
+
+fn render_file_tree_node(
+    ui: &mut egui::Ui,
+    node: &FileTreeNode,
+    prefix: &str,
+    epoch: u64,
+    default_open: bool,
+    active_path: Option<&str>,
+    clicked_out: &mut Option<String>,
+) {
+    for (folder_name, child) in &node.folders {
+        let folder_id = format!("{prefix}/{folder_name}");
+        let item_total = child.folders.len() + child.files.len();
+        egui::CollapsingHeader::new(format!("📁 {folder_name} ({item_total})"))
+            .id_salt((epoch, &folder_id))
+            .default_open(default_open)
+            .show(ui, |ui| {
+                render_file_tree_node(
+                    ui,
+                    child,
+                    &folder_id,
+                    epoch,
+                    default_open,
+                    active_path,
+                    clicked_out,
+                );
+            });
+    }
+    for (file_name, full_path) in &node.files {
+        let icon = if file_name.ends_with(".so") {
+            "⚙"
+        } else if file_name.ends_with(".dex") {
+            "📦"
+        } else if file_name.ends_with(".xml") {
+            "📋"
+        } else {
+            "📄"
+        };
+        let selected = active_path == Some(full_path.as_str());
+        if ui
+            .selectable_label(selected, format!("{icon} {file_name}"))
+            .on_hover_text(full_path)
+            .clicked()
+        {
+            *clicked_out = Some(full_path.clone());
+        }
     }
 }
 
