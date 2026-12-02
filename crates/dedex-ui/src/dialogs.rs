@@ -16,6 +16,7 @@ pub struct MarketplaceTool {
     pub github_repo: Option<&'static str>,
     pub asset_ext: &'static str,
     pub direct_zip_url: Option<&'static str>,
+    pub is_decompiler: bool,
 }
 
 /// Built-in catalog of external decompilers and Android RE utilities.
@@ -30,6 +31,7 @@ pub const MARKETPLACE_TOOLS: &[MarketplaceTool] = &[
         github_repo: Some("java-decompiler/jd-gui"),
         asset_ext: ".jar",
         direct_zip_url: None,
+        is_decompiler: true,
     },
     MarketplaceTool {
         id: "fission",
@@ -41,6 +43,7 @@ pub const MARKETPLACE_TOOLS: &[MarketplaceTool] = &[
         github_repo: None,
         asset_ext: ".zip",
         direct_zip_url: Some("https://github.com/cingxcong/Fission/archive/refs/heads/main.zip"),
+        is_decompiler: true,
     },
     MarketplaceTool {
         id: "apktool",
@@ -52,6 +55,7 @@ pub const MARKETPLACE_TOOLS: &[MarketplaceTool] = &[
         github_repo: Some("iBotPeaches/Apktool"),
         asset_ext: ".jar",
         direct_zip_url: None,
+        is_decompiler: true,
     },
     MarketplaceTool {
         id: "jadx",
@@ -62,6 +66,7 @@ pub const MARKETPLACE_TOOLS: &[MarketplaceTool] = &[
         github_repo: Some("skylot/jadx"),
         asset_ext: ".zip",
         direct_zip_url: None,
+        is_decompiler: true,
     },
     MarketplaceTool {
         id: "adb",
@@ -74,6 +79,7 @@ pub const MARKETPLACE_TOOLS: &[MarketplaceTool] = &[
         direct_zip_url: Some(
             "https://dl.google.com/android/repository/platform-tools-latest-windows.zip",
         ),
+        is_decompiler: false,
     },
     MarketplaceTool {
         id: "uber-apk-signer",
@@ -85,8 +91,26 @@ pub const MARKETPLACE_TOOLS: &[MarketplaceTool] = &[
         github_repo: Some("patrickfav/uber-apk-signer"),
         asset_ext: ".jar",
         direct_zip_url: None,
+        is_decompiler: false,
     },
 ];
+
+/// Returns true if a Marketplace tool has been downloaded into `dedex_tools/<id>/`.
+pub fn is_tool_installed(id: &str) -> bool {
+    let tool_dir = Path::new("dedex_tools").join(id);
+    tool_dir.exists()
+        && std::fs::read_dir(&tool_dir)
+            .map(|mut d| d.next().is_some())
+            .unwrap_or(false)
+}
+
+/// Lists all downloaded external decompilers available in `dedex_tools/`.
+pub fn installed_decompilers() -> Vec<&'static MarketplaceTool> {
+    MARKETPLACE_TOOLS
+        .iter()
+        .filter(|t| t.is_decompiler && is_tool_installed(t.id))
+        .collect()
+}
 
 /// Action requested from the Marketplace dialog.
 #[derive(Debug, Clone)]
@@ -117,6 +141,7 @@ pub fn show_dialog(
     max_blocks: &mut usize,
     dark_mode: &mut bool,
     adb_path: &mut String,
+    active_decompiler: &mut String,
     status_msg: &mut String,
     icon_tex: Option<&egui::TextureHandle>,
 ) -> Option<MarketplaceAction> {
@@ -264,10 +289,7 @@ pub fn show_dialog(
                             let full_w = ui.available_width();
                             for tool in MARKETPLACE_TOOLS {
                                 let tool_dir = Path::new("dedex_tools").join(tool.id);
-                                let installed = tool_dir.exists()
-                                    && std::fs::read_dir(&tool_dir)
-                                        .map(|mut d| d.next().is_some())
-                                        .unwrap_or(false);
+                                let installed = is_tool_installed(tool.id);
                                 let badge_col = match tool.id {
                                     "jd-gui" | "jadx" => egui::Color32::from_rgb(56, 139, 253),
                                     "fission" => egui::Color32::from_rgb(163, 113, 247),
@@ -354,6 +376,33 @@ pub fn show_dialog(
                                                 action = Some(MarketplaceAction::OpenUrl(
                                                     tool.url.to_string(),
                                                 ));
+                                            }
+                                            if tool.is_decompiler && installed {
+                                                let is_active = active_decompiler == tool.name;
+                                                let lbl = if is_active {
+                                                    "✔ Active Decompiler"
+                                                } else {
+                                                    "⭐ Set as Decompiler"
+                                                };
+                                                let btn_col = if is_active {
+                                                    egui::Color32::from_rgb(35, 134, 54)
+                                                } else {
+                                                    egui::Color32::from_rgb(130, 80, 223)
+                                                };
+                                                let set_btn = egui::Button::new(
+                                                    egui::RichText::new(lbl)
+                                                        .color(egui::Color32::WHITE)
+                                                        .strong(),
+                                                )
+                                                .fill(btn_col)
+                                                .rounding(5.0);
+                                                if ui.add(set_btn).clicked() {
+                                                    *active_decompiler = tool.name.to_string();
+                                                    *status_msg = format!(
+                                                        "Active decompiler set to {}",
+                                                        tool.name
+                                                    );
+                                                }
                                             }
                                             if tool.id == "adb" {
                                                 let local_adb = tool_dir

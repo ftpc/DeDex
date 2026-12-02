@@ -36,7 +36,9 @@ use dedex_native::{
 use dedex_verify::{
     reverify_method_equivalence, verify_and_heal_method, DalvikMicroEmulator, MethodReverifyResult,
 };
-use dialogs::{show_dialog, ActiveDialog, MarketplaceAction, MarketplaceTool};
+use dialogs::{
+    installed_decompilers, show_dialog, ActiveDialog, MarketplaceAction, MarketplaceTool,
+};
 use eframe::egui;
 use project::{
     decompile_whole_package, export_dedex_project, export_gradle_project, import_dedex_project,
@@ -209,6 +211,7 @@ pub struct DedexApp {
     icon_tex: Option<egui::TextureHandle>,
     proguard_map: Option<ProguardMapping>,
     adb_path: String,
+    active_decompiler: String,
     console: ConsolePanelState,
     bg_tx: mpsc::Sender<(String, String)>,
     bg_rx: mpsc::Receiver<(String, String)>,
@@ -262,6 +265,7 @@ impl Default for DedexApp {
             icon_tex: None,
             proguard_map: None,
             adb_path: "adb".to_string(),
+            active_decompiler: "DeDex".to_string(),
             console: ConsolePanelState::default(),
             bg_tx,
             bg_rx,
@@ -654,6 +658,69 @@ impl DedexApp {
             .filter(|s| !s.is_empty())
             .unwrap_or("package");
         let safe_stem = sanitize_c_identifier(stem);
+
+        if self.active_decompiler != "DeDex" {
+            let target = self.path_input.trim().trim_matches('"').to_string();
+            let tool = self.active_decompiler.clone();
+            match tool.as_str() {
+                "JADX" => {
+                    let out_dir = format!("dedex_out\\{safe_stem}_jadx");
+                    let ps = format!(
+                        "$exe = Get-ChildItem 'dedex_tools\\jadx' -Recurse -Filter 'jadx.bat' | Select-Object -First 1 -ExpandProperty FullName; \
+                         if (-not $exe) {{ throw 'jadx.bat not found in dedex_tools\\jadx' }}; \
+                         & $exe -d '{out_dir}' '{target}'"
+                    );
+                    self.spawn_bg_command(
+                        "Decompile with JADX",
+                        "powershell",
+                        vec!["-NoProfile".into(), "-Command".into(), ps],
+                        180,
+                    );
+                    return;
+                }
+                "Apktool" => {
+                    let out_dir = format!("dedex_out\\{safe_stem}_apktool");
+                    let ps = format!(
+                        "$jar = Get-ChildItem 'dedex_tools\\apktool' -Recurse -Filter '*.jar' | Select-Object -First 1 -ExpandProperty FullName; \
+                         if (-not $jar) {{ throw 'apktool jar not found in dedex_tools\\apktool' }}; \
+                         java -jar $jar d -f -o '{out_dir}' '{target}'"
+                    );
+                    self.spawn_bg_command(
+                        "Decompile with Apktool",
+                        "powershell",
+                        vec!["-NoProfile".into(), "-Command".into(), ps],
+                        180,
+                    );
+                    return;
+                }
+                "JD-GUI" => {
+                    let ps = format!(
+                        "$jar = Get-ChildItem 'dedex_tools\\jd-gui' -Recurse -Filter '*.jar' | Select-Object -First 1 -ExpandProperty FullName; \
+                         if (-not $jar) {{ throw 'jd-gui jar not found in dedex_tools\\jd-gui' }}; \
+                         Start-Process java -ArgumentList '-jar', $jar, '{target}'"
+                    );
+                    self.spawn_bg_command(
+                        "Launch JD-GUI",
+                        "powershell",
+                        vec!["-NoProfile".into(), "-Command".into(), ps],
+                        15,
+                    );
+                    return;
+                }
+                "Fission" => {
+                    let ps = "Get-ChildItem 'dedex_tools\\fission' -Recurse -Filter 'Cargo.toml' | Select-Object -First 1 -ExpandProperty FullName".to_string();
+                    self.spawn_bg_command(
+                        "Inspect Fission Workspace",
+                        "powershell",
+                        vec!["-NoProfile".into(), "-Command".into(), ps],
+                        15,
+                    );
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         let out_root = Path::new("dedex_out").join(safe_stem);
         let budget = self.current_budget();
         match decompile_whole_package(
@@ -1893,6 +1960,42 @@ impl eframe::App for DedexApp {
                 ui.strong(file_label).on_hover_text(&self.path_input);
 
                 ui.separator();
+                ui.label("Decompiler:");
+                let installed_list = installed_decompilers();
+                let selected_label = if self.active_decompiler == "DeDex" {
+                    "DeDex (Default)".to_string()
+                } else {
+                    self.active_decompiler.clone()
+                };
+                egui::ComboBox::from_id_salt("top_decompiler_select")
+                    .selected_text(&selected_label)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_value(
+                                &mut self.active_decompiler,
+                                "DeDex".to_string(),
+                                "🦀 DeDex (Default)",
+                            )
+                            .clicked()
+                        {
+                            self.status_msg = "Active decompiler set to DeDex (Default).".into();
+                        }
+                        for tool in &installed_list {
+                            if ui
+                                .selectable_value(
+                                    &mut self.active_decompiler,
+                                    tool.name.to_string(),
+                                    format!("🔌 {}", tool.name),
+                                )
+                                .clicked()
+                            {
+                                self.status_msg =
+                                    format!("Active decompiler set to {}.", tool.name);
+                            }
+                        }
+                    });
+
+                ui.separator();
                 ui.label("Fuzzy Search:");
                 let search_resp = ui.add(
                     egui::TextEdit::singleline(&mut self.search_query)
@@ -2255,6 +2358,7 @@ impl eframe::App for DedexApp {
             &mut self.max_blocks,
             &mut self.dark_mode,
             &mut self.adb_path,
+            &mut self.active_decompiler,
             &mut self.status_msg,
             self.icon_tex.as_ref(),
         );
