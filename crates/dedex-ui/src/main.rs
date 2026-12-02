@@ -16,8 +16,8 @@ use dedex_container::{
     SignatureReport,
 };
 use dedex_core::{
-    detect_file_kind, AndroidFileKind, BudgetConfig, ByteSource, IndexedItem, SymbolIndex, Tier,
-    VerificationStatus,
+    detect_file_kind, sanitize_export_path, AndroidFileKind, BudgetConfig, ByteSource, IndexedItem,
+    SymbolIndex, Tier, VerificationStatus,
 };
 use dedex_dalvik_ir::{
     decode_instructions, decompile_class, emit_recompilable_java_unit, lift_to_ssa,
@@ -27,13 +27,19 @@ use dedex_dex::{extract_embedded_dex_slices, DexFile, ProguardMapping};
 use dedex_hybrid::{inspect_hybrid_apk, HybridReport};
 use dedex_jni::{resolve_jni_xrefs, JniXref};
 use dedex_learn::FailureCorpus;
-use dedex_native::ElfFile;
+use dedex_native::{
+    decompile_native_symbol, emit_cmake_jni_project, sanitize_c_identifier, ElfFile,
+    NativeFunctionHir,
+};
 use dedex_verify::{
     reverify_method_equivalence, verify_and_heal_method, DalvikMicroEmulator, MethodReverifyResult,
 };
 use dialogs::{show_dialog, ActiveDialog};
 use eframe::egui;
-use project::{export_dedex_project, export_gradle_project, import_dedex_project, DedexProject};
+use project::{
+    decompile_whole_package, export_dedex_project, export_gradle_project, import_dedex_project,
+    DedexProject,
+};
 use serde::{Deserialize, Serialize};
 use syntax::highlight_code;
 use terminal::{pick_android_file_windows, run_shell, ConsolePanelState, TerminalKind};
@@ -82,14 +88,43 @@ enum RightTab {
     Reverification,
 }
 
-/// An open decompiled class tab in the center editor area.
+/// Content of an open center editor tab.
+#[derive(Debug, Clone)]
+pub enum EditorTabContent {
+    DalvikClass {
+        decompiled: DecompiledClass,
+        recompilable_java: String,
+        selected_method_idx: usize,
+        show_full_file: bool,
+    },
+    NativeOrFile {
+        archive_path: String,
+        code: String,
+        is_native_so: bool,
+    },
+}
+
+/// An open decompiled class or archive file tab in the center editor area.
 #[derive(Debug, Clone)]
 pub struct OpenClassTab {
     pub descriptor: String,
     pub short_name: String,
-    pub decompiled: DecompiledClass,
-    pub recompilable_java: String,
-    pub selected_method_idx: usize,
+    pub is_dalvik: bool,
+    pub content: EditorTabContent,
+}
+
+impl OpenClassTab {
+    fn dalvik_parts(&self) -> Option<(&DecompiledClass, &str, usize)> {
+        match &self.content {
+            EditorTabContent::DalvikClass {
+                decompiled,
+                recompilable_java,
+                selected_method_idx,
+                ..
+            } => Some((decompiled, recompilable_java.as_str(), *selected_method_idx)),
+            EditorTabContent::NativeOrFile { .. } => None,
+        }
+    }
 }
 
 /// Synchronized IDE workspace model.
@@ -113,6 +148,7 @@ pub struct DedexApp {
     right_tab: RightTab,
     loaded_dex_buffers: Vec<Vec<u8>>,
     loaded_so_buffers: Vec<(String, Vec<u8>)>,
+    loaded_archive_raw: Option<Vec<u8>>,
     show_left_panel: bool,
     left_minimized: bool,
     left_maximized: bool,
@@ -159,6 +195,7 @@ impl Default for DedexApp {
             right_tab: RightTab::SmaliAndCfg,
             loaded_dex_buffers: Vec::new(),
             loaded_so_buffers: Vec::new(),
+            loaded_archive_raw: None,
             show_left_panel: true,
             left_minimized: false,
             left_maximized: false,
@@ -193,6 +230,7 @@ impl DedexApp {
     fn close_package(&mut self) {
         self.loaded_dex_buffers.clear();
         self.loaded_so_buffers.clear();
+        self.loaded_archive_raw = None;
         self.classes.clear();
         self.archive_files.clear();
         self.symbol_index = SymbolIndex::new();
@@ -238,6 +276,7 @@ impl DedexApp {
             | AndroidFileKind::Apks
             | AndroidFileKind::Apex => {
                 if let Ok(zip) = LenientZip::parse(bytes) {
+                    self.loaded_archive_raw = Some(bytes.to_vec());
                     self.archive_files = zip.entries().iter().map(|e| e.name.clone()).collect();
                     self.signatures = inspect_signatures(bytes, &zip).ok();
                     self.manifest = zip
@@ -348,6 +387,9 @@ impl DedexApp {
             if let Some(desc) = entry {
                 self.select_class(&desc);
             }
+        } else if let Some((so_name, _)) = self.loaded_so_buffers.first().cloned() {
+            self.left_tab = LeftTab::ProjectExplorer;
+            self.open_archive_file(&so_name);
         }
     }
 
@@ -355,20 +397,18 @@ impl DedexApp {
         self.open_tabs.get(self.active_center_tab)
     }
 
-    fn select_class(&mut self, desc: &str) {
-        self.selected_class = Some(desc.to_string());
-        self.last_reverify = None;
-        if let Some(existing_idx) = self.open_tabs.iter().position(|t| t.descriptor == desc) {
-            self.active_center_tab = existing_idx;
-            return;
-        }
-        let budget = self.current_budget();
+    fn decompile_class_entry(
+        &self,
+        desc: &str,
+        budget: &BudgetConfig,
+        show_full_file: bool,
+    ) -> Option<OpenClassTab> {
         for raw in &self.loaded_dex_buffers {
             if let Ok(dex) = DexFile::parse(raw) {
                 for i in 0..dex.class_count() {
                     if let Ok(outline) = dex.class_outline(i) {
                         if outline.descriptor == desc {
-                            let mut cls = decompile_class(&dex, &outline, &budget);
+                            let mut cls = decompile_class(&dex, &outline, budget);
                             cls.methods = cls
                                 .methods
                                 .into_iter()
@@ -381,15 +421,322 @@ impl DedexApp {
                                 .next()
                                 .unwrap_or(&cls.java_name)
                                 .to_string();
-                            self.open_tabs.push(OpenClassTab {
+                            return Some(OpenClassTab {
                                 descriptor: desc.to_string(),
                                 short_name,
-                                decompiled: cls,
-                                recompilable_java: recomp,
-                                selected_method_idx: 0,
+                                is_dalvik: true,
+                                content: EditorTabContent::DalvikClass {
+                                    decompiled: cls,
+                                    recompilable_java: recomp,
+                                    selected_method_idx: 0,
+                                    show_full_file,
+                                },
                             });
-                            self.active_center_tab = self.open_tabs.len().saturating_sub(1);
-                            return;
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn select_class(&mut self, desc: &str) {
+        self.selected_class = Some(desc.to_string());
+        self.last_reverify = None;
+        if let Some(existing_idx) = self.open_tabs.iter().position(|t| t.descriptor == desc) {
+            self.active_center_tab = existing_idx;
+            return;
+        }
+        let budget = self.current_budget();
+        if let Some(tab) = self.decompile_class_entry(desc, &budget, false) {
+            self.open_tabs.push(tab);
+            self.active_center_tab = self.open_tabs.len().saturating_sub(1);
+        }
+    }
+
+    fn lift_native_buffer_to_source(&self, lib_name: &str, raw: &[u8]) -> String {
+        let budget = self.current_budget();
+        let Ok(elf) = ElfFile::parse(raw) else {
+            return format!("// Failed to parse ELF binary: {lib_name}\n");
+        };
+        let mut fns: Vec<(NativeFunctionHir, Option<String>)> = Vec::new();
+        for sym in elf
+            .dynamic_symbols
+            .iter()
+            .filter(|s| s.is_defined && s.is_function)
+            .take(200)
+        {
+            let sig = self
+                .jni_xrefs
+                .iter()
+                .find(|x| x.matched_symbol.as_deref() == Some(sym.name.as_str()))
+                .map(|x| x.c_signature.clone());
+            let art = decompile_native_symbol(&elf, sym, sig.as_deref(), &budget);
+            fns.push((art.data, sig));
+        }
+        if fns.is_empty() {
+            return format!(
+                "// No defined exported functions found in {lib_name} (ABI: {:?})\n",
+                elf.abi
+            );
+        }
+        let refs: Vec<(&NativeFunctionHir, Option<&str>)> =
+            fns.iter().map(|(h, s)| (h, s.as_deref())).collect();
+        let proj = emit_cmake_jni_project(lib_name, &refs);
+        format!(
+            "// Decompiled {lib_name} ({} functions, ABI: {:?})\n\n{}",
+            proj.function_count, elf.abi, proj.source_c
+        )
+    }
+
+    fn open_archive_file(&mut self, file_path: &str) {
+        if let Some(existing_idx) = self
+            .open_tabs
+            .iter()
+            .position(|t| t.descriptor == file_path)
+        {
+            self.active_center_tab = existing_idx;
+            return;
+        }
+        let short_name = file_path
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(file_path)
+            .to_string();
+
+        if let Some((_, raw)) = self.loaded_so_buffers.iter().find(|(n, _)| n == file_path) {
+            let code = self.lift_native_buffer_to_source(file_path, raw);
+            self.open_tabs.push(OpenClassTab {
+                descriptor: file_path.to_string(),
+                short_name,
+                is_dalvik: false,
+                content: EditorTabContent::NativeOrFile {
+                    archive_path: file_path.to_string(),
+                    code,
+                    is_native_so: true,
+                },
+            });
+            self.active_center_tab = self.open_tabs.len().saturating_sub(1);
+            return;
+        }
+
+        if file_path.ends_with(".dex") && !self.classes.is_empty() {
+            self.left_tab = LeftTab::Classes;
+            self.status_msg = format!(
+                "Switched to Classes ({} classes indexed from DEX).",
+                self.classes.len()
+            );
+            return;
+        }
+
+        let content = if file_path.ends_with("AndroidManifest.xml") {
+            if let Some(mf) = &self.manifest {
+                mf.xml_text.clone()
+            } else {
+                "<!-- Manifest not decoded -->\n".to_string()
+            }
+        } else if let Some(archive_raw) = &self.loaded_archive_raw {
+            let budget = self.current_budget();
+            if let Ok(zip) = LenientZip::parse(archive_raw) {
+                if let Some(entry) = zip.find_entry(file_path) {
+                    if let Ok(raw) = zip.read_entry(entry, &budget) {
+                        if file_path.ends_with(".xml") {
+                            decode_axml(&raw)
+                                .map(|m| m.xml_text)
+                                .unwrap_or_else(|_| String::from_utf8_lossy(&raw).into_owned())
+                        } else if let Ok(text) = std::str::from_utf8(&raw) {
+                            text.chars().take(120_000).collect()
+                        } else {
+                            let hex_preview: String = raw
+                                .iter()
+                                .take(512)
+                                .map(|b| format!("{b:02x}"))
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            format!(
+                                "/* Binary archive entry: {file_path} ({} bytes) */\n/* Hex preview (first 512 bytes): */\n{hex_preview}\n",
+                                raw.len()
+                            )
+                        }
+                    } else {
+                        format!("// Unable to read archive entry: {file_path}\n")
+                    }
+                } else {
+                    format!("// Entry not found in archive: {file_path}\n")
+                }
+            } else {
+                format!("// File: {file_path}\n")
+            }
+        } else {
+            format!("// Loaded file: {file_path}\n")
+        };
+
+        self.open_tabs.push(OpenClassTab {
+            descriptor: file_path.to_string(),
+            short_name,
+            is_dalvik: false,
+            content: EditorTabContent::NativeOrFile {
+                archive_path: file_path.to_string(),
+                code: content,
+                is_native_so: false,
+            },
+        });
+        self.active_center_tab = self.open_tabs.len().saturating_sub(1);
+    }
+
+    fn decompile_whole_loaded_package(&mut self) {
+        if self.loaded_dex_buffers.is_empty()
+            && self.loaded_so_buffers.is_empty()
+            && self.manifest.is_none()
+        {
+            self.status_msg = "Open an APK / AAB / DEX / .so first before decompiling.".to_string();
+            return;
+        }
+        let stem = Path::new(self.path_input.trim())
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("package");
+        let safe_stem = sanitize_c_identifier(stem);
+        let out_root = Path::new("dedex_out").join(safe_stem);
+        let budget = self.current_budget();
+        match decompile_whole_package(
+            &out_root,
+            self.manifest.as_ref(),
+            &self.hybrid,
+            &self.loaded_dex_buffers,
+            &self.loaded_so_buffers,
+            &self.jni_xrefs,
+            &budget,
+        ) {
+            Ok(stats) => {
+                self.status_msg = format!(
+                    "Decompiled whole package to {}: {} Java classes, {} Smali units, {} native .so libs",
+                    out_root.display(),
+                    stats.classes_written,
+                    stats.smali_written,
+                    stats.native_libs_written
+                );
+                self.console
+                    .log_to_console("Decompile All", &self.status_msg);
+            }
+            Err(e) => {
+                self.status_msg = format!("Whole package decompile failed: {e}");
+            }
+        }
+    }
+
+    fn decompile_active_file(&mut self) {
+        let Some(active) = self.open_tabs.get(self.active_center_tab).cloned() else {
+            self.status_msg =
+                "Open a class or file tab first to decompile a single file.".to_string();
+            return;
+        };
+        let budget = self.current_budget();
+        let single_dir = Path::new("dedex_out").join("single");
+        let _ = std::fs::create_dir_all(&single_dir);
+
+        match active.content {
+            EditorTabContent::DalvikClass { .. } => {
+                if let Some(refreshed) =
+                    self.decompile_class_entry(&active.descriptor, &budget, true)
+                {
+                    let java_code = refreshed
+                        .dalvik_parts()
+                        .map(|(_, j, _)| j.to_string())
+                        .unwrap_or_default();
+                    let rel = refreshed
+                        .dalvik_parts()
+                        .map(|(d, _, _)| d.java_name.replace('.', "/").replace('$', "_"))
+                        .unwrap_or_else(|| "Class".to_string());
+                    if let Ok(dest) = sanitize_export_path(&single_dir, &format!("{rel}.java")) {
+                        if let Some(p) = dest.parent() {
+                            let _ = std::fs::create_dir_all(p);
+                        }
+                        match std::fs::write(&dest, &java_code) {
+                            Ok(()) => {
+                                self.status_msg =
+                                    format!("Decompiled single file to {}", dest.display());
+                            }
+                            Err(e) => {
+                                self.status_msg = format!("Save error ({}): {e}", dest.display());
+                            }
+                        }
+                    }
+                    if let Some(slot) = self.open_tabs.get_mut(self.active_center_tab) {
+                        *slot = refreshed;
+                    }
+                }
+            }
+            EditorTabContent::NativeOrFile {
+                archive_path,
+                code,
+                is_native_so,
+            } => {
+                if is_native_so {
+                    if let Some((_, raw)) = self
+                        .loaded_so_buffers
+                        .iter()
+                        .find(|(n, _)| n == &archive_path)
+                        .cloned()
+                    {
+                        let lifted = self.lift_native_buffer_to_source(&archive_path, &raw);
+                        if let Ok(elf) = ElfFile::parse(&raw) {
+                            let mut fns: Vec<(NativeFunctionHir, Option<String>)> = Vec::new();
+                            for sym in elf
+                                .dynamic_symbols
+                                .iter()
+                                .filter(|s| s.is_defined && s.is_function)
+                                .take(200)
+                            {
+                                let sig = self
+                                    .jni_xrefs
+                                    .iter()
+                                    .find(|x| {
+                                        x.matched_symbol.as_deref() == Some(sym.name.as_str())
+                                    })
+                                    .map(|x| x.c_signature.clone());
+                                let art =
+                                    decompile_native_symbol(&elf, sym, sig.as_deref(), &budget);
+                                fns.push((art.data, sig));
+                            }
+                            let refs: Vec<(&NativeFunctionHir, Option<&str>)> =
+                                fns.iter().map(|(h, s)| (h, s.as_deref())).collect();
+                            let proj = emit_cmake_jni_project(&archive_path, &refs);
+                            let c_stem = sanitize_c_identifier(&active.short_name);
+                            let out_c = single_dir.join(format!("{c_stem}.c"));
+                            let _ =
+                                std::fs::write(single_dir.join("jni_stubs.h"), &proj.jni_stubs_h);
+                            let _ = std::fs::write(&out_c, &proj.source_c);
+                            let _ = std::fs::write(
+                                single_dir.join("CMakeLists.txt"),
+                                &proj.cmake_lists,
+                            );
+                            self.status_msg = format!(
+                                "Decompiled native .so ({} fns) & CMake project to {}",
+                                proj.function_count,
+                                out_c.display()
+                            );
+                        }
+                        if let Some(slot) = self.open_tabs.get_mut(self.active_center_tab) {
+                            if let EditorTabContent::NativeOrFile {
+                                code: slot_code, ..
+                            } = &mut slot.content
+                            {
+                                *slot_code = lifted;
+                            }
+                        }
+                    }
+                } else if let Ok(dest) = sanitize_export_path(&single_dir, &archive_path) {
+                    if let Some(p) = dest.parent() {
+                        let _ = std::fs::create_dir_all(p);
+                    }
+                    match std::fs::write(&dest, &code) {
+                        Ok(()) => {
+                            self.status_msg = format!("Exported single file to {}", dest.display());
+                        }
+                        Err(e) => {
+                            self.status_msg = format!("Save error ({}): {e}", dest.display());
                         }
                     }
                 }
@@ -401,8 +748,11 @@ impl DedexApp {
         let Some(tab) = self.active_tab().cloned() else {
             return;
         };
+        let Some((_, _, m_idx)) = tab.dalvik_parts() else {
+            self.status_msg = "Reverification applies to Dalvik class methods.".to_string();
+            return;
+        };
         let desc = tab.descriptor;
-        let m_idx = tab.selected_method_idx;
         let budget = self.current_budget();
         for raw in &self.loaded_dex_buffers {
             if let Ok(dex) = DexFile::parse(raw) {
@@ -450,8 +800,11 @@ impl DedexApp {
         let Some(tab) = self.active_tab().cloned() else {
             return;
         };
+        let Some((_, _, m_idx)) = tab.dalvik_parts() else {
+            self.status_msg = "Micro-emulation applies to Dalvik class methods.".to_string();
+            return;
+        };
         let desc = tab.descriptor;
-        let m_idx = tab.selected_method_idx;
         let budget = self.current_budget();
         for raw in &self.loaded_dex_buffers {
             if let Ok(dex) = DexFile::parse(raw) {
@@ -526,16 +879,35 @@ impl DedexApp {
 
     fn export_current_java(&mut self) {
         let Some(tab) = self.active_tab().cloned() else {
-            self.status_msg = "Nothing to export — select a class first.".to_string();
+            self.status_msg = "Nothing to export — select a class or file first.".to_string();
             return;
         };
-        let name = tab.decompiled.java_name.replace(['.', '$'], "_");
         let out_dir = Path::new("dedex_out");
         let _ = std::fs::create_dir_all(out_dir);
-        let out_file = out_dir.join(format!("{name}.java"));
-        match std::fs::write(&out_file, &tab.recompilable_java) {
-            Ok(()) => self.status_msg = format!("Exported {}", out_file.display()),
-            Err(e) => self.status_msg = format!("Export error: {e}"),
+        match &tab.content {
+            EditorTabContent::DalvikClass {
+                decompiled,
+                recompilable_java,
+                ..
+            } => {
+                let name = decompiled.java_name.replace(['.', '$'], "_");
+                let out_file = out_dir.join(format!("{name}.java"));
+                match std::fs::write(&out_file, recompilable_java) {
+                    Ok(()) => self.status_msg = format!("Exported {}", out_file.display()),
+                    Err(e) => self.status_msg = format!("Export error: {e}"),
+                }
+            }
+            EditorTabContent::NativeOrFile {
+                code, is_native_so, ..
+            } => {
+                let ext = if *is_native_so { "c" } else { "txt" };
+                let stem = sanitize_c_identifier(&tab.short_name);
+                let out_file = out_dir.join(format!("{stem}.{ext}"));
+                match std::fs::write(&out_file, code) {
+                    Ok(()) => self.status_msg = format!("Exported {}", out_file.display()),
+                    Err(e) => self.status_msg = format!("Export error: {e}"),
+                }
+            }
         }
     }
 
@@ -774,10 +1146,19 @@ impl DedexApp {
                 LeftTab::Classes,
                 format!("🌳 Classes ({})", self.classes.len()),
             );
+            if (!self.loaded_dex_buffers.is_empty() || !self.loaded_so_buffers.is_empty())
+                && ui
+                    .small_button("⚙ Decompile All")
+                    .on_hover_text("Decompile entire loaded APK/DEX/.so into dedex_out/")
+                    .clicked()
+            {
+                self.decompile_whole_loaded_package();
+            }
         });
         ui.separator();
 
         let mut open_picker = false;
+        let mut clicked_archive: Option<String> = None;
         match self.left_tab {
             LeftTab::ProjectExplorer => {
                 egui::ScrollArea::vertical().show(ui, |ui| {
@@ -792,9 +1173,27 @@ impl DedexApp {
                             "Or drag & drop an .apk, .aab, .dex, or .so file onto this window.",
                         );
                     } else {
-                        ui.strong(format!("Package Files ({}):", self.archive_files.len()));
+                        ui.strong(format!(
+                            "Package Files ({}) — click to open:",
+                            self.archive_files.len()
+                        ));
                         for f in self.archive_files.iter().take(400) {
-                            ui.label(format!("📄 {f}"));
+                            let icon = if f.ends_with(".so") {
+                                "⚙"
+                            } else if f.ends_with(".dex") {
+                                "📦"
+                            } else {
+                                "📄"
+                            };
+                            let selected = self
+                                .active_tab()
+                                .is_some_and(|t| t.descriptor == f.as_str());
+                            if ui
+                                .selectable_label(selected, format!("{icon} {f}"))
+                                .clicked()
+                            {
+                                clicked_archive = Some(f.clone());
+                            }
                         }
                     }
                 });
@@ -829,6 +1228,9 @@ impl DedexApp {
                     self.select_class(&c);
                 }
             }
+        }
+        if let Some(arc) = clicked_archive {
+            self.open_archive_file(&arc);
         }
         if open_picker {
             if let Some(picked) = pick_android_file_windows() {
@@ -876,14 +1278,21 @@ impl DedexApp {
         egui::ScrollArea::vertical().show(ui, |ui| match self.right_tab {
             RightTab::SmaliAndCfg => {
                 if let Some(tab) = self.active_tab() {
-                    if let Some(m) = tab.decompiled.methods.get(tab.selected_method_idx) {
-                        let job = highlight_code(&m.data.smali, self.dark_mode);
-                        ui.label(job);
-                        if let Some(dot) = &m.data.dot_cfg {
-                            ui.separator();
-                            ui.label("CFG (.dot):");
-                            ui.monospace(dot);
+                    if let Some((decompiled, _, selected_method_idx)) = tab.dalvik_parts() {
+                        if let Some(m) = decompiled.methods.get(selected_method_idx) {
+                            let job = highlight_code(&m.data.smali, self.dark_mode);
+                            ui.label(job);
+                            if let Some(dot) = &m.data.dot_cfg {
+                                ui.separator();
+                                ui.label("CFG (.dot):");
+                                ui.monospace(dot);
+                            }
                         }
+                    } else if let EditorTabContent::NativeOrFile { archive_path, .. } =
+                        &tab.content
+                    {
+                        ui.label(format!("Opened file: {archive_path}"));
+                        ui.small("Use '⚙ Decompile This File' in the editor to export C99/CMake or save.");
                     }
                 }
             }
@@ -1054,18 +1463,26 @@ impl eframe::App for DedexApp {
                 });
 
                 ui.menu_button("✏ Edit", |ui| {
-                    if ui.button("📋 Copy Recompilable Java").clicked() {
+                    if ui.button("📋 Copy Recompilable Java / Source").clicked() {
                         if let Some(tab) = self.active_tab() {
-                            ctx.copy_text(tab.recompilable_java.clone());
-                            self.status_msg = "Copied Java unit to clipboard.".to_string();
+                            let text = match &tab.content {
+                                EditorTabContent::DalvikClass {
+                                    recompilable_java, ..
+                                } => recompilable_java.clone(),
+                                EditorTabContent::NativeOrFile { code, .. } => code.clone(),
+                            };
+                            ctx.copy_text(text);
+                            self.status_msg = "Copied source unit to clipboard.".to_string();
                         }
                         ui.close_menu();
                     }
                     if ui.button("📋 Copy Smali").clicked() {
                         if let Some(tab) = self.active_tab() {
-                            if let Some(m) = tab.decompiled.methods.get(tab.selected_method_idx) {
-                                ctx.copy_text(m.data.smali.clone());
-                                self.status_msg = "Copied Smali to clipboard.".to_string();
+                            if let Some((decompiled, _, m_idx)) = tab.dalvik_parts() {
+                                if let Some(m) = decompiled.methods.get(m_idx) {
+                                    ctx.copy_text(m.data.smali.clone());
+                                    self.status_msg = "Copied Smali to clipboard.".to_string();
+                                }
                             }
                         }
                         ui.close_menu();
@@ -1219,6 +1636,18 @@ impl eframe::App for DedexApp {
                 });
 
                 ui.menu_button("▶ Run", |ui| {
+                    if ui
+                        .button("⚙ Decompile Whole Package (APK / DEX / .so)")
+                        .clicked()
+                    {
+                        self.decompile_whole_loaded_package();
+                        ui.close_menu();
+                    }
+                    if ui.button("📄 Decompile Active Single File").clicked() {
+                        self.decompile_active_file();
+                        ui.close_menu();
+                    }
+                    ui.separator();
                     if ui.button("🧪 Reverify Selected Method (F5)").clicked() {
                         self.reverify_selected_method();
                         ui.close_menu();
@@ -1265,13 +1694,24 @@ impl eframe::App for DedexApp {
                         self.open_target();
                     }
                 }
+                if ui
+                    .button("⚙ Decompile All")
+                    .on_hover_text("Decompile the entire APK/AAB/DEX/.so into dedex_out/")
+                    .clicked()
+                {
+                    self.decompile_whole_loaded_package();
+                }
                 let file_label = if self.path_input.trim().is_empty() {
                     "No file selected".to_string()
                 } else {
-                    self.path_input.clone()
+                    Path::new(self.path_input.trim())
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(&self.path_input)
+                        .to_string()
                 };
                 ui.label("File:");
-                ui.strong(file_label);
+                ui.strong(file_label).on_hover_text(&self.path_input);
 
                 ui.separator();
                 ui.label("Fuzzy Search:");
@@ -1484,8 +1924,18 @@ impl eframe::App for DedexApp {
                 let mut close_tab_idx = None;
                 for (t_idx, tab) in self.open_tabs.iter().enumerate() {
                     let is_active = self.active_center_tab == t_idx;
+                    let icon = match &tab.content {
+                        EditorTabContent::DalvikClass { .. } => "☕",
+                        EditorTabContent::NativeOrFile { is_native_so, .. } => {
+                            if *is_native_so {
+                                "⚙"
+                            } else {
+                                "📄"
+                            }
+                        }
+                    };
                     if ui
-                        .selectable_label(is_active, format!("☕ {}", tab.short_name))
+                        .selectable_label(is_active, format!("{icon} {}", tab.short_name))
                         .clicked()
                     {
                         self.active_center_tab = t_idx;
@@ -1516,35 +1966,106 @@ impl eframe::App for DedexApp {
             ui.separator();
 
             let dark_mode = self.dark_mode;
+            let mut trigger_single_decompile = false;
+            let mut trigger_save_single = false;
             if let Some(tab) = self.open_tabs.get_mut(self.active_center_tab) {
-                ui.heading(&tab.decompiled.java_name);
-                ui.horizontal_wrapped(|ui| {
-                    for (idx, m) in tab.decompiled.methods.iter().enumerate() {
-                        let badge = StatusBadge::from_status(m.tier_used, m.verification_status);
-                        let (b_txt, b_col) = badge.label_and_color();
-                        let label = format!("{} [{}]", m.data.name, b_txt);
-                        if ui
-                            .selectable_label(
-                                tab.selected_method_idx == idx,
-                                egui::RichText::new(label).color(b_col),
-                            )
-                            .clicked()
-                        {
-                            tab.selected_method_idx = idx;
+                match &mut tab.content {
+                    EditorTabContent::DalvikClass {
+                        decompiled,
+                        recompilable_java,
+                        selected_method_idx,
+                        show_full_file,
+                    } => {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.heading(&decompiled.java_name);
+                            ui.separator();
+                            if ui
+                                .button("⚙ Decompile This File")
+                                .on_hover_text("Re-decompile this class with current budget & write to dedex_out/single/")
+                                .clicked()
+                            {
+                                trigger_single_decompile = true;
+                            }
+                            if ui
+                                .button("💾 Save .java")
+                                .on_hover_text("Save this single decompiled .java file (Ctrl+S)")
+                                .clicked()
+                            {
+                                trigger_save_single = true;
+                            }
+                            ui.separator();
+                            ui.selectable_value(show_full_file, false, "Method View");
+                            ui.selectable_value(show_full_file, true, "Full Class (.java)");
+                        });
+                        if *show_full_file {
+                            ui.separator();
+                            egui::ScrollArea::vertical().show(ui, |ui| {
+                                let job = highlight_code(recompilable_java, dark_mode);
+                                ui.label(job);
+                            });
+                        } else {
+                            ui.horizontal_wrapped(|ui| {
+                                for (idx, m) in decompiled.methods.iter().enumerate() {
+                                    let badge =
+                                        StatusBadge::from_status(m.tier_used, m.verification_status);
+                                    let (b_txt, b_col) = badge.label_and_color();
+                                    let label = format!("{} [{}]", m.data.name, b_txt);
+                                    if ui
+                                        .selectable_label(
+                                            *selected_method_idx == idx,
+                                            egui::RichText::new(label).color(b_col),
+                                        )
+                                        .clicked()
+                                    {
+                                        *selected_method_idx = idx;
+                                    }
+                                }
+                            });
+                            ui.separator();
+                            if let Some(m) = decompiled.methods.get(*selected_method_idx) {
+                                egui::ScrollArea::vertical().show(ui, |ui| {
+                                    let job = highlight_code(&m.data.code, dark_mode);
+                                    ui.label(job);
+                                });
+                            }
                         }
                     }
-                });
-                ui.separator();
-                if let Some(m) = tab.decompiled.methods.get(tab.selected_method_idx) {
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        let job = highlight_code(&m.data.code, dark_mode);
-                        ui.label(job);
-                    });
+                    EditorTabContent::NativeOrFile {
+                        archive_path,
+                        code,
+                        is_native_so,
+                    } => {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.heading(archive_path.as_str());
+                            ui.separator();
+                            let btn_lbl = if *is_native_so {
+                                "⚙ Decompile .so + Export CMake"
+                            } else {
+                                "⚙ Decompile / Export This File"
+                            };
+                            if ui.button(btn_lbl).clicked() {
+                                trigger_single_decompile = true;
+                            }
+                            if ui.button("💾 Save File").clicked() {
+                                trigger_save_single = true;
+                            }
+                        });
+                        ui.separator();
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            let job = highlight_code(code, dark_mode);
+                            ui.label(job);
+                        });
+                    }
                 }
             } else {
                 ui.centered_and_justified(|ui| {
-                    ui.label("Click '📂 Open' (or drag & drop an APK/AAB/DEX/SO), then select classes from the left panel to open multiple tabs.");
+                    ui.label("Click '📂 Open' (or drag & drop an APK/AAB/DEX/SO), click '⚙ Decompile All' for the whole package, or select any class/file to decompile individually.");
                 });
+            }
+            if trigger_single_decompile {
+                self.decompile_active_file();
+            } else if trigger_save_single {
+                self.export_current_java();
             }
         });
 
