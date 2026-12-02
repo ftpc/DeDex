@@ -11,8 +11,11 @@ pub struct ProguardMapping {
     pub classes: HashMap<String, String>,
     /// `(obfuscated_class, obfuscated_field)` -> original field name.
     pub fields: HashMap<(String, String), String>,
-    /// `(obfuscated_class, obfuscated_method)` -> original method name.
+    /// `(obfuscated_class, obfuscated_method)` -> original method name (fallback).
     pub methods: HashMap<(String, String), String>,
+    /// `(obfuscated_class, obfuscated_method, comma_joined_java_params)` -> original method name.
+    #[serde(default)]
+    pub methods_by_sig: HashMap<(String, String, String), String>,
 }
 
 impl ProguardMapping {
@@ -42,11 +45,19 @@ impl ProguardMapping {
                     // Strip optional line-number prefix `12:34:`
                     let sig_part = left.rsplit_once(':').map(|(_, s)| s).unwrap_or(left).trim();
                     if let Some((_ret, name_and_args)) = sig_part.split_once(' ') {
-                        if let Some((orig_method, _)) = name_and_args.split_once('(') {
-                            mapping.methods.insert(
-                                (obf_cls.clone(), obf_name),
-                                orig_method.trim().to_string(),
-                            );
+                        if let Some((orig_method, rest)) = name_and_args.split_once('(') {
+                            let orig = orig_method.trim().to_string();
+                            let params = rest
+                                .trim_end_matches(')')
+                                .split(',')
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .collect::<Vec<_>>()
+                                .join(",");
+                            mapping
+                                .methods_by_sig
+                                .insert((obf_cls.clone(), obf_name.clone(), params), orig.clone());
+                            mapping.methods.insert((obf_cls.clone(), obf_name), orig);
                         } else {
                             mapping.fields.insert(
                                 (obf_cls.clone(), obf_name),
@@ -75,6 +86,23 @@ impl ProguardMapping {
             .get(&(obf_class.to_string(), obf_method.to_string()))
             .map(String::as_str)
             .unwrap_or(obf_method)
+    }
+
+    /// Retraces an obfuscated method name using its comma-joined Java parameter types.
+    pub fn retrace_method_with_params<'a>(
+        &'a self,
+        obf_class: &str,
+        obf_method: &'a str,
+        java_params_csv: &str,
+    ) -> &'a str {
+        self.methods_by_sig
+            .get(&(
+                obf_class.to_string(),
+                obf_method.to_string(),
+                java_params_csv.to_string(),
+            ))
+            .map(String::as_str)
+            .unwrap_or_else(|| self.retrace_method(obf_class, obf_method))
     }
 
     /// Retraces an obfuscated field name.

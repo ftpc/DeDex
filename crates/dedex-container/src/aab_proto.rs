@@ -119,6 +119,7 @@ fn parse_xml_attribute(bytes: &[u8]) -> Option<(String, String)> {
     let mut cur = 0;
     let mut name = String::new();
     let mut value = String::new();
+    let mut compiled_val: Option<String> = None;
     while cur < bytes.len() {
         let tag = read_varint(bytes, &mut cur).ok()?;
         let field = tag >> 3;
@@ -136,6 +137,12 @@ fn parse_xml_attribute(bytes: &[u8]) -> Option<(String, String)> {
                 value = String::from_utf8_lossy(&bytes[cur..end]).into_owned();
                 cur = end;
             }
+            (5, 2) => {
+                let len = read_varint(bytes, &mut cur).ok()? as usize;
+                let end = cur.saturating_add(len).min(bytes.len());
+                compiled_val = parse_compiled_item_prim(&bytes[cur..end]);
+                cur = end;
+            }
             (_, 0) => {
                 let _ = read_varint(bytes, &mut cur).ok()?;
             }
@@ -151,8 +158,67 @@ fn parse_xml_attribute(bytes: &[u8]) -> Option<(String, String)> {
     if name.is_empty() {
         None
     } else {
-        Some((name, value))
+        let final_val = if value.is_empty() {
+            compiled_val.unwrap_or_default()
+        } else {
+            value
+        };
+        Some((name, final_val))
     }
+}
+
+fn parse_compiled_item_prim(item_bytes: &[u8]) -> Option<String> {
+    let mut cur = 0;
+    while cur < item_bytes.len() {
+        let tag = read_varint(item_bytes, &mut cur).ok()?;
+        let field = tag >> 3;
+        let wire = tag & 0x07;
+        match (field, wire) {
+            (7, 2) => {
+                let len = read_varint(item_bytes, &mut cur).ok()? as usize;
+                let end = cur.saturating_add(len).min(item_bytes.len());
+                let prim = &item_bytes[cur..end];
+                let mut pcur = 0;
+                while pcur < prim.len() {
+                    let ptag = read_varint(prim, &mut pcur).ok()?;
+                    let pf = ptag >> 3;
+                    let pw = ptag & 0x07;
+                    match (pf, pw) {
+                        (3 | 4 | 6, 0) => {
+                            let v = read_varint(prim, &mut pcur).ok()? as i32;
+                            return Some(v.to_string());
+                        }
+                        (5, 0) => {
+                            let v = read_varint(prim, &mut pcur).ok()?;
+                            return Some((v != 0).to_string());
+                        }
+                        (_, 0) => {
+                            let _ = read_varint(prim, &mut pcur).ok()?;
+                        }
+                        (_, 2) => {
+                            let plen = read_varint(prim, &mut pcur).ok()? as usize;
+                            pcur = pcur.saturating_add(plen).min(prim.len());
+                        }
+                        (_, 5) => pcur = pcur.saturating_add(4).min(prim.len()),
+                        (_, 1) => pcur = pcur.saturating_add(8).min(prim.len()),
+                        _ => break,
+                    }
+                }
+                cur = end;
+            }
+            (_, 0) => {
+                let _ = read_varint(item_bytes, &mut cur).ok()?;
+            }
+            (_, 2) => {
+                let len = read_varint(item_bytes, &mut cur).ok()? as usize;
+                cur = cur.saturating_add(len).min(item_bytes.len());
+            }
+            (_, 5) => cur = cur.saturating_add(4).min(item_bytes.len()),
+            (_, 1) => cur = cur.saturating_add(8).min(item_bytes.len()),
+            _ => break,
+        }
+    }
+    None
 }
 
 fn read_varint(bytes: &[u8], cur: &mut usize) -> Result<u64> {

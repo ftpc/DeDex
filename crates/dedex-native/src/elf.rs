@@ -51,6 +51,15 @@ pub struct ElfSymbol {
     pub section_index: u16,
 }
 
+/// Parsed ELF program header (`PT_LOAD`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ElfSegment {
+    pub p_type: u32,
+    pub vaddr: u64,
+    pub offset: u64,
+    pub filesz: u64,
+}
+
 /// Zero-copy ELF binary view.
 #[derive(Debug, Clone)]
 pub struct ElfFile<'a> {
@@ -58,6 +67,7 @@ pub struct ElfFile<'a> {
     pub is_64: bool,
     pub abi: AndroidAbi,
     pub entry_point: u64,
+    pub segments: Vec<ElfSegment>,
     pub sections: Vec<ElfSection>,
     pub dynamic_symbols: Vec<ElfSymbol>,
 }
@@ -94,7 +104,7 @@ impl<'a> ElfFile<'a> {
         let e_machine = read_u16(data, 18)?;
         let abi = AndroidAbi::from_e_machine(e_machine);
 
-        let (entry_point, shoff, shentsize, shnum, shstrndx) = if is_64 {
+        let (entry_point, phoff, phentsize, phnum, shoff, shentsize, shnum, shstrndx) = if is_64 {
             if data.len() < 64 {
                 return Err(DedexError::BoundsExceeded {
                     context: "ELF64 header",
@@ -104,6 +114,9 @@ impl<'a> ElfFile<'a> {
             }
             (
                 read_u64(data, 24)?,
+                read_u64(data, 32)? as usize,
+                read_u16(data, 54)? as usize,
+                read_u16(data, 56)? as usize,
                 read_u64(data, 40)? as usize,
                 read_u16(data, 58)? as usize,
                 read_u16(data, 60)? as usize,
@@ -112,12 +125,48 @@ impl<'a> ElfFile<'a> {
         } else {
             (
                 read_u32(data, 24)? as u64,
+                read_u32(data, 28)? as usize,
+                read_u16(data, 42)? as usize,
+                read_u16(data, 44)? as usize,
                 read_u32(data, 32)? as usize,
                 read_u16(data, 46)? as usize,
                 read_u16(data, 48)? as usize,
                 read_u16(data, 50)? as usize,
             )
         };
+
+        let mut segments = Vec::new();
+        if phoff > 0 && phentsize >= if is_64 { 56 } else { 32 } {
+            for i in 0..phnum.min(1024) {
+                let off = phoff.saturating_add(i.saturating_mul(phentsize));
+                if off + phentsize > data.len() {
+                    break;
+                }
+                let (p_type, offset, vaddr, filesz) = if is_64 {
+                    (
+                        read_u32(data, off)?,
+                        read_u64(data, off + 8)?,
+                        read_u64(data, off + 16)?,
+                        read_u64(data, off + 32)?,
+                    )
+                } else {
+                    (
+                        read_u32(data, off)?,
+                        read_u32(data, off + 4)? as u64,
+                        read_u32(data, off + 8)? as u64,
+                        read_u32(data, off + 16)? as u64,
+                    )
+                };
+                if p_type == 1 {
+                    segments.push(ElfSegment {
+                        p_type,
+                        vaddr,
+                        offset,
+                        filesz,
+                    });
+                }
+            }
+        }
 
         let mut raw_sections = Vec::new();
         if shoff > 0 && shentsize >= if is_64 { 64 } else { 40 } {
@@ -185,6 +234,7 @@ impl<'a> ElfFile<'a> {
             is_64,
             abi,
             entry_point,
+            segments,
             sections,
             dynamic_symbols,
         })
@@ -198,8 +248,14 @@ impl<'a> ElfFile<'a> {
             .and_then(|s| slice_range(self.data, s.offset, s.size))
     }
 
-    /// Converts a virtual address (`vaddr`) to a file offset using section mappings.
+    /// Converts a virtual address (`vaddr`) to a file offset using `PT_LOAD` segments or section mappings.
     pub fn vaddr_to_offset(&self, vaddr: u64) -> Option<usize> {
+        for seg in &self.segments {
+            if vaddr >= seg.vaddr && vaddr < seg.vaddr.saturating_add(seg.filesz) {
+                let off = seg.offset.saturating_add(vaddr - seg.vaddr);
+                return usize::try_from(off).ok();
+            }
+        }
         for s in &self.sections {
             if s.addr > 0 && vaddr >= s.addr && vaddr < s.addr.saturating_add(s.size) {
                 let off = s.offset.saturating_add(vaddr - s.addr);

@@ -35,13 +35,51 @@ pub fn solve_types(ssa: &SsaMethod) -> TypeSolveResult {
                         SsaRhs::StrConst(_) => Some("Ljava/lang/String;".to_string()),
                         SsaRhs::ClassConst(_) => Some("Ljava/lang/Class;".to_string()),
                         SsaRhs::NewInstance(ty) | SsaRhs::CheckCast { ty, .. } => Some(ty.clone()),
-                        SsaRhs::NewArray { elem_ty, .. } => Some(elem_ty.clone()),
+                        SsaRhs::NewArray { elem_ty, .. } => Some(if elem_ty.starts_with('[') {
+                            elem_ty.clone()
+                        } else {
+                            format!("[{elem_ty}")
+                        }),
+                        SsaRhs::FilledNewArray { ty, .. } => Some(ty.clone()),
+                        SsaRhs::Param { ty, .. } => Some(ty.clone()),
+                        SsaRhs::Phi(incoming) => incoming
+                            .iter()
+                            .find_map(|(_, id)| res.types.get(id).cloned()),
+                        SsaRhs::ArrayGet { arr, .. } => res
+                            .types
+                            .get(arr)
+                            .and_then(|t| t.strip_prefix('['))
+                            .map(str::to_string),
+                        SsaRhs::Unary { op, src } => match *op {
+                            "(long)" => Some("J".to_string()),
+                            "(float)" => Some("F".to_string()),
+                            "(double)" => Some("D".to_string()),
+                            "(int)" => Some("I".to_string()),
+                            "(byte)" => Some("B".to_string()),
+                            "(char)" => Some("C".to_string()),
+                            "(short)" => Some("S".to_string()),
+                            _ => res.types.get(src).cloned(),
+                        },
+                        SsaRhs::MethodHandle(_) => {
+                            Some("Ljava/lang/invoke/MethodHandle;".to_string())
+                        }
+                        SsaRhs::MethodType(_) => Some("Ljava/lang/invoke/MethodType;".to_string()),
                         SsaRhs::InstanceOf { .. } => Some("Z".to_string()),
                         SsaRhs::ArrayLength(_) => Some("I".to_string()),
                         SsaRhs::FieldGet { ty, .. } => Some(ty.clone()),
                         SsaRhs::Invoke { ret_ty, .. } => Some(ret_ty.clone()),
                         SsaRhs::CaughtException => Some("Ljava/lang/Throwable;".to_string()),
-                        SsaRhs::Binary { lhs, .. } | SsaRhs::BinaryLit { lhs, .. } => res
+                        SsaRhs::Binary { op, lhs, .. } => {
+                            if op.starts_with("cmp") {
+                                Some("I".to_string())
+                            } else {
+                                res.types
+                                    .get(lhs)
+                                    .cloned()
+                                    .or_else(|| Some("I".to_string()))
+                            }
+                        }
+                        SsaRhs::BinaryLit { lhs, .. } => res
                             .types
                             .get(lhs)
                             .cloned()
@@ -61,6 +99,7 @@ pub fn solve_types(ssa: &SsaMethod) -> TypeSolveResult {
                                 let new_ref =
                                     TypeDescriptor::parse(&ty).is_some_and(|t| t.is_reference());
                                 if ex_ref != new_ref {
+                                    res.has_conflict = true;
                                     res.assumptions.push(Assumption {
                                         kind: AssumptionKind::UnprovenType,
                                         message: format!(

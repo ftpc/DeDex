@@ -891,9 +891,9 @@ impl DedexApp {
                                         &code_item.insns,
                                         budget.max_instructions,
                                     );
-                                    if let Ok(cfg) =
-                                        ControlFlowGraph::build(&insns, &code_item.tries, &budget)
-                                    {
+                                    if let Ok(cfg) = ControlFlowGraph::build_with_code_item(
+                                        &insns, &code_item, &budget,
+                                    ) {
                                         let ssa = lift_to_ssa(&cfg, &dex);
                                         let name = dex
                                             .method_ref(m.method_idx)
@@ -1609,16 +1609,80 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
                 }
             }
             RightTab::JniXrefs => {
+                let mut jump_target: Option<String> = None;
                 for x in &self.jni_xrefs {
-                    ui.label(format!(
-                        "{}::{} -> {:?}",
-                        x.java_class, x.method_name, x.binding_kind
-                    ));
+                    if ui
+                        .link(format!(
+                            "{}::{} -> {:?}",
+                            x.java_class, x.method_name, x.binding_kind
+                        ))
+                        .clicked()
+                    {
+                        jump_target = Some(x.java_class.clone());
+                    }
                     ui.monospace(&x.c_signature);
                     ui.separator();
                 }
+                if let Some(cls_desc) = jump_target {
+                    self.select_class(&cls_desc);
+                }
             }
             RightTab::ManifestAndHybrid => {
+                ui.strong("Hybrid Frameworks:");
+                if let Some(fl) = &self.hybrid.flutter {
+                    ui.label(format!(
+                        "• Flutter (Dart snapshot {} | {} strings)",
+                        fl.snapshot_hash.as_deref().unwrap_or("unknown"),
+                        fl.dart_strings_sample.len()
+                    ));
+                }
+                if let Some(hm) = &self.hybrid.hermes {
+                    ui.label(format!(
+                        "• React Native / Hermes (version {})",
+                        hm.version
+                    ));
+                }
+                if let Some(il) = &self.hybrid.il2cpp {
+                    ui.label(format!(
+                        "• Unity IL2CPP (metadata v{} | {} strings)",
+                        il.version,
+                        il.string_literal_count
+                    ));
+                }
+                if !self.hybrid.xamarin_assemblies.is_empty() {
+                    ui.label(format!(
+                        "• Xamarin/.NET ({} assemblies)",
+                        self.hybrid.xamarin_assemblies.len()
+                    ));
+                }
+                if !self.hybrid.webview_assets.is_empty() {
+                    ui.label(format!(
+                        "• WebView/Cordova ({} assets)",
+                        self.hybrid.webview_assets.len()
+                    ));
+                }
+                if self.hybrid.flutter.is_none()
+                    && self.hybrid.hermes.is_none()
+                    && self.hybrid.il2cpp.is_none()
+                    && self.hybrid.xamarin_assemblies.is_empty()
+                    && self.hybrid.webview_assets.is_empty()
+                {
+                    ui.label("Native / Standard Dalvik (no hybrid framework detected)");
+                }
+                ui.separator();
+                if let Some(sig) = &self.signatures {
+                    ui.strong("APK Signatures:");
+                    ui.label(format!(
+                        "v1: {} | v2: {} | v3: {} | v3.1: {} | v4: {} | Certs: {}",
+                        sig.has_v1,
+                        sig.has_v2,
+                        sig.has_v3,
+                        sig.has_v3_1,
+                        sig.has_v4,
+                        sig.certificates.len()
+                    ));
+                    ui.separator();
+                }
                 if let Some(mf) = &self.manifest {
                     ui.strong(format!("Package: {}", mf.package_name));
                     ui.label(format!("Permissions: {}", mf.permissions.len()));

@@ -3,10 +3,10 @@
 use std::collections::{BTreeSet, HashMap};
 
 use dedex_core::{BudgetConfig, DedexError, Result};
-use dedex_dex::TryItem;
+use dedex_dex::{CatchHandler, CodeItem, TryItem};
 use serde::{Deserialize, Serialize};
 
-use crate::decoder::{DecodedInsn, InsnKind};
+use crate::decoder::{parse_switch_targets, DecodedInsn, InsnKind};
 
 /// A single basic block in a Dalvik method CFG.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,6 +29,31 @@ pub struct ControlFlowGraph {
 impl ControlFlowGraph {
     /// Builds a CFG from decoded instructions and try/catch metadata.
     pub fn build(insns: &[DecodedInsn], tries: &[TryItem], budget: &BudgetConfig) -> Result<Self> {
+        Self::build_internal(insns, tries, &[], &[], budget)
+    }
+
+    /// Builds a CFG with full `CodeItem` metadata (catch handlers and switch payloads).
+    pub fn build_with_code_item(
+        insns: &[DecodedInsn],
+        code_item: &CodeItem,
+        budget: &BudgetConfig,
+    ) -> Result<Self> {
+        Self::build_internal(
+            insns,
+            &code_item.tries,
+            &code_item.catch_handlers,
+            &code_item.insns,
+            budget,
+        )
+    }
+
+    fn build_internal(
+        insns: &[DecodedInsn],
+        tries: &[TryItem],
+        catch_handlers: &[CatchHandler],
+        raw_insns: &[u16],
+        budget: &BudgetConfig,
+    ) -> Result<Self> {
         if insns.is_empty() {
             return Ok(Self {
                 blocks: Vec::new(),
@@ -55,6 +80,20 @@ impl ControlFlowGraph {
                         leaders.insert(next.offset);
                     }
                 }
+                InsnKind::Switch {
+                    payload_off,
+                    sparse,
+                    ..
+                } => {
+                    for (_, tgt) in
+                        parse_switch_targets(raw_insns, insn.offset, *payload_off, *sparse)
+                    {
+                        leaders.insert(tgt);
+                    }
+                    if let Some(next) = insns.get(i + 1) {
+                        leaders.insert(next.offset);
+                    }
+                }
                 InsnKind::ReturnVoid | InsnKind::Return { .. } | InsnKind::Throw { .. } => {
                     if let Some(next) = insns.get(i + 1) {
                         leaders.insert(next.offset);
@@ -67,6 +106,17 @@ impl ControlFlowGraph {
         for t in tries {
             leaders.insert(t.start_addr);
             leaders.insert(t.start_addr.saturating_add(t.insn_count as u32));
+        }
+        let mut catch_offsets = BTreeSet::new();
+        for ch in catch_handlers {
+            for h in &ch.handlers {
+                leaders.insert(h.addr);
+                catch_offsets.insert(h.addr);
+            }
+            if let Some(ca) = ch.catch_all_addr {
+                leaders.insert(ca);
+                catch_offsets.insert(ca);
+            }
         }
 
         if leaders.len() > budget.max_basic_blocks {
@@ -95,7 +145,7 @@ impl ControlFlowGraph {
                 insns: Vec::new(),
                 succs: Vec::new(),
                 exception_succs: Vec::new(),
-                is_catch_handler: false,
+                is_catch_handler: catch_offsets.contains(&start_offset),
             })
             .collect();
 
@@ -133,10 +183,55 @@ impl ControlFlowGraph {
                         }
                     }
                 }
+                InsnKind::Switch {
+                    payload_off,
+                    sparse,
+                    ..
+                } => {
+                    if b_idx + 1 < blocks.len() {
+                        blocks[b_idx].succs.push(b_idx + 1);
+                    }
+                    for (_, tgt) in
+                        parse_switch_targets(raw_insns, last.offset, *payload_off, *sparse)
+                    {
+                        if let Some(&target_id) = offset_to_block.get(&tgt) {
+                            if !blocks[b_idx].succs.contains(&target_id) {
+                                blocks[b_idx].succs.push(target_id);
+                            }
+                        }
+                    }
+                }
                 InsnKind::ReturnVoid | InsnKind::Return { .. } | InsnKind::Throw { .. } => {}
                 _ => {
                     if b_idx + 1 < blocks.len() {
                         blocks[b_idx].succs.push(b_idx + 1);
+                    }
+                }
+            }
+
+            let blk_start = blocks[b_idx].start_offset;
+            for t in tries {
+                if blk_start >= t.start_addr
+                    && blk_start < t.start_addr.saturating_add(t.insn_count as u32)
+                {
+                    if let Some(ch) = catch_handlers
+                        .iter()
+                        .find(|c| c.offset_from_list == t.handler_off)
+                    {
+                        for h in &ch.handlers {
+                            if let Some(&cid) = offset_to_block.get(&h.addr) {
+                                if !blocks[b_idx].exception_succs.contains(&cid) {
+                                    blocks[b_idx].exception_succs.push(cid);
+                                }
+                            }
+                        }
+                        if let Some(ca) = ch.catch_all_addr {
+                            if let Some(&cid) = offset_to_block.get(&ca) {
+                                if !blocks[b_idx].exception_succs.contains(&cid) {
+                                    blocks[b_idx].exception_succs.push(cid);
+                                }
+                            }
+                        }
                     }
                 }
             }

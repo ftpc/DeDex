@@ -370,20 +370,34 @@ impl<'a> DexFile<'a> {
     /// Reads a method `code_item` at `code_off`.
     pub fn code_item(&self, code_off: u32) -> Result<CodeItem> {
         let off = code_off as usize;
-        if off + 16 > self.data.len() {
-            return Err(DedexError::BoundsExceeded {
-                context: "DEX code_item",
-                offset: off,
-                needed: 16,
-            });
-        }
-        let registers_size = read_u16(self.data, off)?;
-        let ins_size = read_u16(self.data, off + 2)?;
-        let outs_size = read_u16(self.data, off + 4)?;
-        let tries_size = read_u16(self.data, off + 6)? as usize;
-        let insns_size = read_u32(self.data, off + 12)? as usize;
-
-        let insns_start = off + 16;
+        let (registers_size, ins_size, outs_size, tries_size, insns_size, insns_start) =
+            if self.header.is_compact_dex {
+                let hdr = crate::cdex::parse_cdex_code_item_header(self.data, off)?;
+                (
+                    hdr.registers_size,
+                    hdr.ins_size,
+                    hdr.outs_size,
+                    hdr.tries_size,
+                    hdr.insns_size,
+                    hdr.insns_start,
+                )
+            } else {
+                if off + 16 > self.data.len() {
+                    return Err(DedexError::BoundsExceeded {
+                        context: "DEX code_item",
+                        offset: off,
+                        needed: 16,
+                    });
+                }
+                (
+                    read_u16(self.data, off)?,
+                    read_u16(self.data, off + 2)?,
+                    read_u16(self.data, off + 4)?,
+                    read_u16(self.data, off + 6)? as usize,
+                    read_u32(self.data, off + 12)? as usize,
+                    off + 16,
+                )
+            };
         let insns_bytes = insns_size.saturating_mul(2);
         if insns_start.saturating_add(insns_bytes) > self.data.len() {
             return Err(DedexError::BoundsExceeded {

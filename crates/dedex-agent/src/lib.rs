@@ -55,10 +55,23 @@ pub fn triage_package(path: &Path, corpus_path: Option<&Path>) -> Result<TriageR
         Some(p) => FailureCorpus::load(p).unwrap_or_default(),
         None => FailureCorpus::default(),
     };
+    let mut observed_strings: Vec<String> = Vec::new();
 
     for entry in zip.dex_entries() {
         if let Ok(raw) = zip.read_entry(entry, &budget) {
             if let Ok(dex) = DexFile::parse(&raw) {
+                for s_idx in 0..dex.header().string_ids_size.min(20_000) {
+                    if let Ok(s) = dex.string(s_idx) {
+                        if s.contains("AES")
+                            || s.contains("DexClassLoader")
+                            || s.contains("InMemoryDexClassLoader")
+                            || s.contains("http://")
+                            || s.contains("TrustManager")
+                        {
+                            observed_strings.push(s);
+                        }
+                    }
+                }
                 for idx in 0..dex.class_count() {
                     if let Ok(outline) = dex.class_outline(idx) {
                         let cls = decompile_class(&dex, &outline, &budget);
@@ -90,7 +103,7 @@ pub fn triage_package(path: &Path, corpus_path: Option<&Path>) -> Result<TriageR
         let _ = corpus.save(p);
     }
 
-    let mut security_findings = run_security_playbook(manifest.as_ref(), &[]);
+    let mut security_findings = run_security_playbook(manifest.as_ref(), &observed_strings);
     for lib_entry in zip.native_lib_entries() {
         if let Ok(lib_bytes) = zip.read_entry(lib_entry, &budget) {
             if let Ok(elf) = dedex_native::ElfFile::parse(&lib_bytes) {

@@ -85,6 +85,12 @@ const CORE_CLASS_STUBS: &[ApiClassStub] = &[
         min_api: 1,
     },
     ApiClassStub {
+        descriptor: "Landroid/os/BaseBundle;",
+        superclass: Some("Ljava/lang/Object;"),
+        is_interface: false,
+        min_api: 21,
+    },
+    ApiClassStub {
         descriptor: "Landroid/os/Bundle;",
         superclass: Some("Landroid/os/BaseBundle;"),
         is_interface: false,
@@ -115,10 +121,28 @@ const CORE_CLASS_STUBS: &[ApiClassStub] = &[
         min_api: 1,
     },
     ApiClassStub {
+        descriptor: "Landroid/view/ViewGroup;",
+        superclass: Some("Landroid/view/View;"),
+        is_interface: false,
+        min_api: 1,
+    },
+    ApiClassStub {
         descriptor: "Landroid/webkit/WebView;",
         superclass: Some("Landroid/widget/AbsoluteLayout;"),
         is_interface: false,
         min_api: 1,
+    },
+    ApiClassStub {
+        descriptor: "Landroid/widget/AbsoluteLayout;",
+        superclass: Some("Landroid/view/ViewGroup;"),
+        is_interface: false,
+        min_api: 1,
+    },
+    ApiClassStub {
+        descriptor: "Ldalvik/system/BaseDexClassLoader;",
+        superclass: Some("Ljava/lang/ClassLoader;"),
+        is_interface: false,
+        min_api: 14,
     },
     ApiClassStub {
         descriptor: "Ldalvik/system/DexClassLoader;",
@@ -127,9 +151,21 @@ const CORE_CLASS_STUBS: &[ApiClassStub] = &[
         min_api: 3,
     },
     ApiClassStub {
+        descriptor: "Ljava/lang/AbstractStringBuilder;",
+        superclass: Some("Ljava/lang/Object;"),
+        is_interface: false,
+        min_api: 1,
+    },
+    ApiClassStub {
         descriptor: "Ljava/lang/CharSequence;",
         superclass: None,
         is_interface: true,
+        min_api: 1,
+    },
+    ApiClassStub {
+        descriptor: "Ljava/lang/ClassLoader;",
+        superclass: Some("Ljava/lang/Object;"),
+        is_interface: false,
         min_api: 1,
     },
     ApiClassStub {

@@ -58,9 +58,9 @@ impl SsaInterpreter {
         &self,
         ssa: &SsaMethod,
         initial_vars: &[(SsaId, EmuValue)],
-    ) -> Result<Option<EmuValue>> {
+    ) -> Result<(Option<EmuValue>, bool)> {
         if ssa.blocks.is_empty() {
-            return Ok(None);
+            return Ok((None, false));
         }
         let mut env: HashMap<SsaId, EmuValue> = HashMap::new();
         for (id, val) in initial_vars {
@@ -83,13 +83,15 @@ impl SsaInterpreter {
 
                 match &stmt.kind {
                     SsaStmtKind::Assign { dst, rhs } => {
-                        let val = eval_rhs(&env, rhs);
+                        let Some(val) = eval_rhs(&env, *dst, rhs) else {
+                            return Ok((None, true));
+                        };
                         env.insert(*dst, val);
                     }
                     SsaStmtKind::Return(Some(id)) => {
-                        return Ok(Some(env.get(id).cloned().unwrap_or(EmuValue::Null)));
+                        return Ok((Some(env.get(id).cloned().unwrap_or(EmuValue::Null)), false));
                     }
-                    SsaStmtKind::Return(None) => return Ok(None),
+                    SsaStmtKind::Return(None) => return Ok((None, false)),
                     SsaStmtKind::Goto { target_block } => {
                         block_idx = *target_block;
                         jumped = true;
@@ -127,7 +129,7 @@ impl SsaInterpreter {
                     | SsaStmtKind::InvokeCustomVoid { .. }
                     | SsaStmtKind::FieldPut { .. }
                     | SsaStmtKind::ArrayPut { .. }
-                    | SsaStmtKind::Throw(_) => return Ok(None),
+                    | SsaStmtKind::Throw(_) => return Ok((None, true)),
                     SsaStmtKind::Monitor { .. } | SsaStmtKind::RawComment(_) => {}
                 }
             }
@@ -139,7 +141,7 @@ impl SsaInterpreter {
                 }
             }
         }
-        Ok(None)
+        Ok((None, false))
     }
 }
 
@@ -154,6 +156,7 @@ pub fn reverify_method_equivalence(
     let seeds = [0i64, 1, -1, 42, i32::MAX as i64, i64::MAX];
     let mut divergences = Vec::new();
     let mut tests_run = 0usize;
+    let mut any_unsupported = false;
 
     for &seed in &seeds {
         tests_run += 1;
@@ -161,7 +164,10 @@ pub fn reverify_method_equivalence(
         let lifted = interp.execute(ssa, &[(0, EmuValue::Int(seed))]);
 
         match (orig, lifted) {
-            (Ok(o), Ok(l)) => {
+            (Ok(o), Ok((l, l_unsupported))) => {
+                if o.hit_unsupported || l_unsupported {
+                    any_unsupported = true;
+                }
                 if o.return_value != l {
                     divergences.push(Divergence {
                         input_seed: seed,
@@ -185,7 +191,7 @@ pub fn reverify_method_equivalence(
         }
     }
 
-    let status = if divergences.is_empty() {
+    let status = if divergences.is_empty() && !any_unsupported {
         VerificationStatus::Verified
     } else {
         VerificationStatus::Partial
@@ -236,21 +242,35 @@ pub fn check_javac_recompilable(
     }
 }
 
-fn eval_rhs(env: &HashMap<SsaId, EmuValue>, rhs: &SsaRhs) -> EmuValue {
+fn eval_rhs(env: &HashMap<SsaId, EmuValue>, dst: SsaId, rhs: &SsaRhs) -> Option<EmuValue> {
     match rhs {
-        SsaRhs::Var(id) => env.get(id).cloned().unwrap_or(EmuValue::Int(0)),
-        SsaRhs::IntConst(v, _) => EmuValue::Int(*v),
-        SsaRhs::StrConst(s) => EmuValue::Str(s.clone()),
+        SsaRhs::Var(id) => Some(env.get(id).cloned().unwrap_or(EmuValue::Int(0))),
+        SsaRhs::IntConst(v, _) => Some(EmuValue::Int(*v)),
+        SsaRhs::StrConst(s) => Some(EmuValue::Str(s.clone())),
         SsaRhs::Binary { op, lhs, rhs } => {
             let l = as_int(env.get(lhs));
             let r = as_int(env.get(rhs));
-            EmuValue::Int(eval_binop(op, l, r))
+            Some(EmuValue::Int(eval_binop(op, l, r)))
         }
         SsaRhs::BinaryLit { op, lhs, lit } => {
             let l = as_int(env.get(lhs));
-            EmuValue::Int(eval_binop(op, l, *lit as i64))
+            Some(EmuValue::Int(eval_binop(op, l, *lit as i64)))
         }
-        _ => EmuValue::Null,
+        SsaRhs::Unary { op, src } => {
+            let v = as_int(env.get(src));
+            let res = match *op {
+                "-" => v.wrapping_neg(),
+                "~" => !v,
+                "(int)" => (v as i32) as i64,
+                "(byte)" => (v as i8) as i64,
+                "(char)" => (v as u16) as i64,
+                "(short)" => (v as i16) as i64,
+                _ => v,
+            };
+            Some(EmuValue::Int(res))
+        }
+        SsaRhs::Param { .. } => Some(env.get(&dst).cloned().unwrap_or(EmuValue::Int(0))),
+        _ => None,
     }
 }
 

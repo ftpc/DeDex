@@ -37,15 +37,20 @@ pub fn verify_and_heal_method(
         let edge_inputs = [0i64, -1i64, i64::MAX];
         let mut all_ok = true;
         for &inp in &edge_inputs {
-            if emu.execute(code_insns, &[(0, EmuValue::Int(inp))]).is_err() {
-                all_ok = false;
-                break;
+            match emu.execute(code_insns, &[(0, EmuValue::Int(inp))]) {
+                Ok(out) if !out.hit_unsupported => {}
+                _ => {
+                    all_ok = false;
+                    break;
+                }
             }
         }
         if all_ok && !has_type_warnings && artifact.tier_used == Tier::Tier1Structured {
             artifact.verification_status = VerificationStatus::Verified;
             return artifact;
         }
+        artifact.verification_status = VerificationStatus::Partial;
+        return artifact;
     }
 
     if artifact.tier_used == Tier::Tier1Structured && !has_type_warnings {
