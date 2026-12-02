@@ -78,11 +78,15 @@ fn main() -> ExitCode {
         };
     }
 
-    if args.len() < 3 {
+    let target_arg = args
+        .iter()
+        .skip(2)
+        .find(|a| !a.starts_with('-'))
+        .map(String::as_str);
+    let Some(target) = target_arg else {
         print_usage();
         return ExitCode::from(2);
-    }
-    let target = &args[2];
+    };
 
     match cmd {
         "info" => cmd_info(target, as_json),
@@ -301,7 +305,9 @@ fn cmd_reverify(
                         continue;
                     };
                     let insns = decode_instructions(&code_item.insns, budget.max_instructions);
-                    let Ok(cfg) = ControlFlowGraph::build(&insns, &code_item.tries, &budget) else {
+                    let Ok(cfg) =
+                        ControlFlowGraph::build_with_code_item(&insns, &code_item, &budget)
+                    else {
                         continue;
                     };
                     let ssa = lift_to_ssa(&cfg, &dex);
@@ -561,9 +567,15 @@ fn cmd_native(
             let refs: Vec<(&dedex_native::NativeFunctionHir, Option<&str>)> =
                 fns.iter().map(|f| (f, None)).collect();
             let proj = emit_cmake_jni_project(lib_name, &refs);
-            let _ = std::fs::write(out_dir.join("jni_stubs.h"), &proj.jni_stubs_h);
-            let _ = std::fs::write(out_dir.join(format!("{c_stem}.c")), &proj.source_c);
-            let _ = std::fs::write(out_dir.join("CMakeLists.txt"), &proj.cmake_lists);
+            let lib_dir = if per_lib.len() > 1 {
+                out_dir.join(&c_stem)
+            } else {
+                out_dir.to_path_buf()
+            };
+            let _ = std::fs::create_dir_all(&lib_dir);
+            let _ = std::fs::write(lib_dir.join("jni_stubs.h"), &proj.jni_stubs_h);
+            let _ = std::fs::write(lib_dir.join(format!("{c_stem}.c")), &proj.source_c);
+            let _ = std::fs::write(lib_dir.join("CMakeLists.txt"), &proj.cmake_lists);
             exported_files += 1;
         }
         if !as_json {

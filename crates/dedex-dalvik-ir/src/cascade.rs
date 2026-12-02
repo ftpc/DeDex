@@ -12,7 +12,7 @@ use crate::cfg::ControlFlowGraph;
 use crate::decoder::decode_instructions;
 use crate::java_emit::emit_java_from_ssa_with_tries;
 use crate::smali_emit::emit_smali;
-use crate::ssa::lift_to_ssa;
+use crate::ssa::lift_to_ssa_with_params;
 use crate::type_solver::solve_types;
 
 /// Decompiled method payload.
@@ -99,7 +99,7 @@ pub fn decompile_method(
             label: "code_item".to_string(),
         }];
 
-        let cfg = match ControlFlowGraph::build(&insns, &code_item.tries, budget) {
+        let cfg = match ControlFlowGraph::build_with_code_item(&insns, &code_item, budget) {
             Ok(c) => c,
             Err(err) => {
                 // Tier 5 fallback when CFG budget is exceeded
@@ -124,7 +124,7 @@ pub fn decompile_method(
         };
 
         let dot_cfg = Some(cfg.to_dot(&name));
-        let ssa = lift_to_ssa(&cfg, dex);
+        let ssa = lift_to_ssa_with_params(&cfg, dex, Some(&code_item), Some(method));
         let type_res = solve_types(&ssa);
 
         let chosen_tier = if cfg.has_irreducible_edges {

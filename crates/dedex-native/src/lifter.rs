@@ -189,9 +189,7 @@ fn lift_symbol_internal(
                     };
                     match &op {
                         NirOp::Ret => {
-                            c_body.push_str("    return x0;\n");
-                            nir_ops.push(op);
-                            break;
+                            c_body.push_str(&format!("  loc_{pc:x}:\n    return x0;\n"));
                         }
                         NirOp::MovImm { dst, imm } => {
                             c_body.push_str(&format!("    int64_t {dst} = {imm:#x};\n"));
@@ -264,14 +262,15 @@ fn lift_symbol_internal(
                     ]);
                     let pc = sym.addr + (i as u64) * 4;
                     if word == 0xe12f_ff1e {
-                        c_body.push_str("    return r0;\n");
+                        c_body.push_str(&format!("  loc_{pc:x}:\n    return r0;\n"));
                         nir_ops.push(NirOp::Ret);
-                        break;
                     } else if (word & 0x0f00_0000) == 0x0b00_0000 {
+                        let imm24 = ((word & 0x00ff_ffff) as i32) << 8 >> 6;
+                        let tgt = (pc as i64 + 8 + imm24 as i64).max(0) as u64;
                         let op = NirOp::Call {
-                            target: format!("sub_{:x}", pc.wrapping_add(8)),
+                            target: format!("sub_{tgt:x}"),
                         };
-                        c_body.push_str(&format!("    sub_{:x}();\n", pc.wrapping_add(8)));
+                        c_body.push_str(&format!("    sub_{tgt:x}();\n"));
                         nir_ops.push(op);
                     } else {
                         c_body.push_str(&format!("    /* {pc:#x}: arm32 {word:#010x} */\n"));
@@ -736,7 +735,11 @@ pub fn emit_recompilable_c_unit(
             NirOp::Add { dst, lhs, rhs } => {
                 let d = sanitize_c_identifier(dst);
                 let l = sanitize_c_identifier(lhs);
-                let r = sanitize_c_identifier(rhs);
+                let r = if rhs.chars().all(|c| c.is_ascii_digit()) {
+                    rhs.clone()
+                } else {
+                    sanitize_c_identifier(rhs)
+                };
                 out.push_str(&format!("    {d} = {l} + {r};\n"));
             }
             NirOp::Sub { dst, lhs, rhs } => {

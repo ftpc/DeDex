@@ -81,6 +81,22 @@ pub enum InsnKind {
         len: u16,
         type_idx: u32,
     },
+    FilledNewArray {
+        type_idx: u32,
+        args: Vec<u16>,
+    },
+    FillArrayData {
+        reg: u16,
+        payload_off: i32,
+    },
+    ConstMethodHandle {
+        dst: u16,
+        handle_idx: u32,
+    },
+    ConstMethodType {
+        dst: u16,
+        proto_idx: u32,
+    },
     Throw {
         reg: u16,
     },
@@ -291,6 +307,52 @@ fn decode_3rc_args(insns: &[u16], pc: usize, w0: u16) -> Vec<u16> {
     (0..count.min(255)).map(|i| start + i).collect()
 }
 
+/// Parses `(case_key, target_pc)` pairs from a `packed-switch` or `sparse-switch` payload.
+pub fn parse_switch_targets(
+    insns: &[u16],
+    switch_pc: u32,
+    payload_off: i32,
+    sparse: bool,
+) -> Vec<(i32, u32)> {
+    let payload_pc_i64 = switch_pc as i64 + payload_off as i64;
+    if payload_pc_i64 < 0 || (payload_pc_i64 as usize) + 1 >= insns.len() {
+        return Vec::new();
+    }
+    let p = payload_pc_i64 as usize;
+    let ident = insns[p];
+    let size = insns[p + 1] as usize;
+    if sparse && ident == 0x0200 {
+        let mut out = Vec::with_capacity(size.min(4096));
+        let keys_start = p + 2;
+        let targets_start = keys_start + size * 2;
+        for i in 0..size.min(4096) {
+            if targets_start + i * 2 + 1 >= insns.len() {
+                break;
+            }
+            let key = i32_at(insns, keys_start + i * 2);
+            let rel = i32_at(insns, targets_start + i * 2);
+            let tgt = (switch_pc as i64 + rel as i64).max(0) as u32;
+            out.push((key, tgt));
+        }
+        out
+    } else if !sparse && ident == 0x0100 && p + 3 < insns.len() {
+        let first_key = i32_at(insns, p + 2);
+        let targets_start = p + 4;
+        let mut out = Vec::with_capacity(size.min(4096));
+        for i in 0..size.min(4096) {
+            if targets_start + i * 2 + 1 >= insns.len() {
+                break;
+            }
+            let rel = i32_at(insns, targets_start + i * 2);
+            let tgt = (switch_pc as i64 + rel as i64).max(0) as u32;
+            out.push((first_key.wrapping_add(i as i32), tgt));
+        }
+        out
+    } else {
+        Vec::new()
+    }
+}
+
 fn decode_one(insns: &[u16], pc: usize, w0: u16, op: u8) -> (&'static str, u32, InsnKind) {
     let aa = (w0 >> 8) & 0xff;
     let a4 = (w0 >> 8) & 0xf;
@@ -348,6 +410,16 @@ fn decode_one(insns: &[u16], pc: usize, w0: u16, op: u8) -> (&'static str, u32, 
                 is_wide: true,
             },
         ),
+        0x06 => (
+            "move-wide/16",
+            3,
+            InsnKind::Move {
+                dst: u16_at(insns, pc + 1),
+                src: u16_at(insns, pc + 2),
+                is_object: false,
+                is_wide: true,
+            },
+        ),
         0x07 => (
             "move-object",
             1,
@@ -364,6 +436,16 @@ fn decode_one(insns: &[u16], pc: usize, w0: u16, op: u8) -> (&'static str, u32, 
             InsnKind::Move {
                 dst: aa,
                 src: u16_at(insns, pc + 1),
+                is_object: true,
+                is_wide: false,
+            },
+        ),
+        0x09 => (
+            "move-object/16",
+            3,
+            InsnKind::Move {
+                dst: u16_at(insns, pc + 1),
+                src: u16_at(insns, pc + 2),
                 is_object: true,
                 is_wide: false,
             },
@@ -494,6 +576,15 @@ fn decode_one(insns: &[u16], pc: usize, w0: u16, op: u8) -> (&'static str, u32, 
                 },
             )
         }
+        0x19 => (
+            "const-wide/high16",
+            2,
+            InsnKind::ConstInt {
+                dst: aa,
+                value: ((u16_at(insns, pc + 1) as u64) << 48) as i64,
+                is_wide: true,
+            },
+        ),
         0x1a => (
             "const-string",
             2,
@@ -571,6 +662,30 @@ fn decode_one(insns: &[u16], pc: usize, w0: u16, op: u8) -> (&'static str, u32, 
                 dst: a4,
                 len: b4,
                 type_idx: u16_at(insns, pc + 1) as u32,
+            },
+        ),
+        0x24 => (
+            "filled-new-array",
+            3,
+            InsnKind::FilledNewArray {
+                type_idx: u16_at(insns, pc + 1) as u32,
+                args: decode_35c_args(insns, pc, w0),
+            },
+        ),
+        0x25 => (
+            "filled-new-array/range",
+            3,
+            InsnKind::FilledNewArray {
+                type_idx: u16_at(insns, pc + 1) as u32,
+                args: decode_3rc_args(insns, pc, w0),
+            },
+        ),
+        0x26 => (
+            "fill-array-data",
+            3,
+            InsnKind::FillArrayData {
+                reg: aa,
+                payload_off: i32_at(insns, pc + 1),
             },
         ),
         0x27 => ("throw", 1, InsnKind::Throw { reg: aa }),
@@ -880,15 +995,76 @@ fn decode_one(insns: &[u16], pc: usize, w0: u16, op: u8) -> (&'static str, u32, 
                 args: decode_3rc_args(insns, pc, w0),
             },
         ),
-        0x7b..=0x8f => (
-            "unop",
-            1,
-            InsnKind::Unary {
-                op: "unop",
-                dst: a4,
-                src: b4,
+        0xfe => (
+            "const-method-handle",
+            2,
+            InsnKind::ConstMethodHandle {
+                dst: aa,
+                handle_idx: u16_at(insns, pc + 1) as u32,
             },
         ),
+        0xff => (
+            "const-method-type",
+            2,
+            InsnKind::ConstMethodType {
+                dst: aa,
+                proto_idx: u16_at(insns, pc + 1) as u32,
+            },
+        ),
+        0x2d..=0x31 => {
+            let w1 = u16_at(insns, pc + 1);
+            let (mnemonic, sym) = match op {
+                0x2d => ("cmpl-float", "cmpl-float"),
+                0x2e => ("cmpg-float", "cmpg-float"),
+                0x2f => ("cmpl-double", "cmpl-double"),
+                0x30 => ("cmpg-double", "cmpg-double"),
+                _ => ("cmp-long", "cmp-long"),
+            };
+            (
+                mnemonic,
+                2,
+                InsnKind::Binary {
+                    op: sym,
+                    dst: aa,
+                    lhs: w1 & 0xff,
+                    rhs: (w1 >> 8) & 0xff,
+                },
+            )
+        }
+        0x7b..=0x8f => {
+            let (mnemonic, sym) = match op {
+                0x7b => ("neg-int", "-"),
+                0x7c => ("not-int", "~"),
+                0x7d => ("neg-long", "-"),
+                0x7e => ("not-long", "~"),
+                0x7f => ("neg-float", "-"),
+                0x80 => ("neg-double", "-"),
+                0x81 => ("int-to-long", "(long)"),
+                0x82 => ("int-to-float", "(float)"),
+                0x83 => ("int-to-double", "(double)"),
+                0x84 => ("long-to-int", "(int)"),
+                0x85 => ("long-to-float", "(float)"),
+                0x86 => ("long-to-double", "(double)"),
+                0x87 => ("float-to-int", "(int)"),
+                0x88 => ("float-to-long", "(long)"),
+                0x89 => ("float-to-double", "(double)"),
+                0x8a => ("double-to-int", "(int)"),
+                0x8b => ("double-to-long", "(long)"),
+                0x8c => ("double-to-float", "(float)"),
+                0x8d => ("int-to-byte", "(byte)"),
+                0x8e => ("int-to-char", "(char)"),
+                _ => ("int-to-short", "(short)"),
+            };
+            (
+                mnemonic,
+                1,
+                InsnKind::Unary {
+                    op: sym,
+                    dst: a4,
+                    src: b4,
+                },
+            )
+        }
         _ => ("unknown", 1, InsnKind::Unknown { raw_word: w0 }),
     }
 }

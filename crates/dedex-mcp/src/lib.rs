@@ -6,12 +6,12 @@ use std::path::Path;
 
 use dedex_container::{decode_axml, inspect_signatures, LenientZip};
 use dedex_core::{BudgetConfig, ByteSource};
-use dedex_dalvik_ir::decompile_class;
+use dedex_dalvik_ir::{decode_instructions, decompile_class};
 use dedex_dex::DexFile;
 use dedex_hybrid::inspect_hybrid_apk;
 use dedex_jni::resolve_jni_xrefs;
 use dedex_native::{decompile_native_symbol_with_mode, ElfFile, NativeLiftMode};
-use dedex_verify::verify_and_heal_method;
+use dedex_verify::{verify_and_heal_method, DalvikMicroEmulator, EmuValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -37,16 +37,51 @@ struct JsonRpcResponse {
 
 /// Returns the list of MCP tools exposed by DeDex.
 pub fn tool_definitions() -> Value {
+    let path_schema = json!({
+        "type": "object",
+        "properties": { "path": { "type": "string", "description": "Path to APK/DEX/SO file" } },
+        "required": ["path"]
+    });
+    let class_schema = json!({
+        "type": "object",
+        "properties": {
+            "path": { "type": "string" },
+            "class": { "type": "string", "description": "Class descriptor substring filter" },
+            "method": { "type": "string", "description": "Optional method name filter" }
+        },
+        "required": ["path"]
+    });
     json!({
         "tools": [
-            { "name": "dedex_inspect_package", "description": "Inspect APK/AAB manifest, permissions, v1-v4 signatures, and hybrid frameworks" },
-            { "name": "dedex_search_classes", "description": "Search classes across all DEX slices in an APK/DEX" },
-            { "name": "dedex_decompile_class", "description": "Decompile a class with the 5-Tier Never-Fail Cascade" },
-            { "name": "dedex_decompile_method", "description": "Decompile a single method with tier & evidence metadata" },
-            { "name": "dedex_jni_xrefs", "description": "Map Java native methods to .so exports & RegisterNatives" },
-            { "name": "dedex_decompile_native", "description": "Lift a native .so function to NIR -> HIR C pseudocode" },
-            { "name": "dedex_emulate_decrypt", "description": "Safely micro-emulate a method in the zero-capability Dalvik sandbox" },
-            { "name": "dedex_verify_method", "description": "Run 3-stage self-healing & differential verification on a method" }
+            { "name": "dedex_inspect_package", "description": "Inspect APK/AAB manifest, permissions, v1-v4 signatures, and hybrid frameworks", "inputSchema": path_schema },
+            { "name": "dedex_search_classes", "description": "Search classes across all DEX slices in an APK/DEX", "inputSchema": {
+                "type": "object",
+                "properties": { "path": { "type": "string" }, "query": { "type": "string" } },
+                "required": ["path"]
+            }},
+            { "name": "dedex_decompile_class", "description": "Decompile a class with the 5-Tier Never-Fail Cascade", "inputSchema": class_schema },
+            { "name": "dedex_decompile_method", "description": "Decompile a single method with tier & evidence metadata", "inputSchema": class_schema },
+            { "name": "dedex_jni_xrefs", "description": "Map Java native methods to .so exports & RegisterNatives", "inputSchema": path_schema },
+            { "name": "dedex_decompile_native", "description": "Lift a native .so function to NIR -> HIR C pseudocode", "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "symbol": { "type": "string" },
+                    "mode": { "type": "string", "enum": ["fast", "deep", "auto"] }
+                },
+                "required": ["path"]
+            }},
+            { "name": "dedex_emulate_decrypt", "description": "Safely micro-emulate a method in the zero-capability Dalvik sandbox", "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "class": { "type": "string" },
+                    "method": { "type": "string" },
+                    "seed": { "type": "integer" }
+                },
+                "required": ["path"]
+            }},
+            { "name": "dedex_verify_method", "description": "Run 3-stage self-healing & differential verification on a method", "inputSchema": class_schema }
         ]
     })
 }
@@ -169,6 +204,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value, String> {
         }
         "dedex_decompile_class" | "dedex_decompile_method" | "dedex_verify_method" => {
             let class_filter = args.get("class").and_then(Value::as_str).unwrap_or("");
+            let method_filter = args.get("method").and_then(Value::as_str);
             let zip = LenientZip::parse(bytes).map_err(|e| e.to_string())?;
             let mut out = Vec::new();
             for entry in zip.dex_entries() {
@@ -178,6 +214,9 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value, String> {
                             if let Ok(outline) = dex.class_outline(i) {
                                 if outline.descriptor.contains(class_filter) {
                                     let mut cls = decompile_class(&dex, &outline, &budget);
+                                    if let Some(mf) = method_filter {
+                                        cls.methods.retain(|m| m.data.name.contains(mf));
+                                    }
                                     if name == "dedex_verify_method" {
                                         cls.methods = cls
                                             .methods
@@ -185,7 +224,9 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value, String> {
                                             .map(|m| verify_and_heal_method(m, None))
                                             .collect();
                                     }
-                                    out.push(cls);
+                                    if !cls.methods.is_empty() || method_filter.is_none() {
+                                        out.push(cls);
+                                    }
                                 }
                             }
                         }
@@ -235,7 +276,53 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value, String> {
                 .collect();
             Ok(json!({ "functions": results }))
         }
-        "dedex_emulate_decrypt" => Ok(json!({ "status": "sandbox_ready", "max_steps": 10000 })),
+        "dedex_emulate_decrypt" => {
+            let class_filter = args.get("class").and_then(Value::as_str).unwrap_or("");
+            let method_filter = args.get("method").and_then(Value::as_str).unwrap_or("");
+            let seed = args.get("seed").and_then(Value::as_i64).unwrap_or(0);
+            let zip = LenientZip::parse(bytes).map_err(|e| e.to_string())?;
+            let emu = DalvikMicroEmulator::default();
+            for entry in zip.dex_entries() {
+                if let Ok(raw) = zip.read_entry(entry, &budget) {
+                    if let Ok(dex) = DexFile::parse(&raw) {
+                        for i in 0..dex.class_count() {
+                            if let Ok(outline) = dex.class_outline(i) {
+                                if !outline.descriptor.contains(class_filter) {
+                                    continue;
+                                }
+                                for m in outline
+                                    .direct_methods
+                                    .iter()
+                                    .chain(outline.virtual_methods.iter())
+                                {
+                                    let mname = dex
+                                        .method_ref(m.method_idx)
+                                        .map(|mr| mr.name)
+                                        .unwrap_or_default();
+                                    if mname.contains(method_filter) && m.code_off != 0 {
+                                        if let Ok(ci) = dex.code_item(m.code_off) {
+                                            let insns = decode_instructions(
+                                                &ci.insns,
+                                                budget.max_instructions,
+                                            );
+                                            let outcome = emu
+                                                .execute(&insns, &[(0, EmuValue::Int(seed))])
+                                                .map_err(|e| e.to_string())?;
+                                            return Ok(json!({
+                                                "class": outline.descriptor,
+                                                "method": mname,
+                                                "outcome": outcome
+                                            }));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Err("no matching method with code_item found".to_string())
+        }
         _ => Err(format!("unknown tool: {name}")),
     }
 }

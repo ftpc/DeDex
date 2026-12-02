@@ -43,7 +43,7 @@ mod tests {
 
     #[test]
     fn test_decode_unknown_opcode_never_panics() {
-        let insns = [0x00ffu16, 0x000eu16];
+        let insns = [0x003eu16, 0x000eu16];
         let decoded = decode_instructions(&insns, 100);
         assert_eq!(decoded.len(), 2);
         assert_eq!(decoded[0].mnemonic, "unknown");

@@ -5,7 +5,7 @@ use std::path::Path;
 
 use dedex_agent::playbook::AuditFinding;
 use dedex_container::{ManifestSummary, SignatureReport};
-use dedex_core::BudgetConfig;
+use dedex_core::{sanitize_export_path, BudgetConfig};
 use dedex_dalvik_ir::{decompile_class, emit_recompilable_java_unit};
 use dedex_dex::DexFile;
 use dedex_hybrid::HybridReport;
@@ -14,6 +14,7 @@ use dedex_native::{
     decompile_native_symbol, emit_cmake_jni_project, sanitize_c_identifier, ElfFile,
     NativeFunctionHir,
 };
+use dedex_verify::verify_and_heal_method;
 use serde::{Deserialize, Serialize};
 
 /// Serializable DeDex workspace snapshot (`.dedex.json`).
@@ -46,6 +47,164 @@ pub fn import_dedex_project(path: &Path) -> Result<DedexProject, String> {
     serde_json::from_str(&raw).map_err(|e| e.to_string())
 }
 
+/// Summary counts produced by whole-package decompilation.
+#[derive(Debug, Clone, Default)]
+pub struct WholeDecompileStats {
+    pub classes_written: usize,
+    pub smali_written: usize,
+    pub native_libs_written: usize,
+}
+
+fn export_dex_classes(
+    java_dir: &Path,
+    smali_dir: Option<&Path>,
+    dex_buffers: &[Vec<u8>],
+    max_classes_per_dex: u32,
+    budget: &BudgetConfig,
+) -> std::io::Result<(usize, usize)> {
+    let mut classes_written = 0usize;
+    let mut smali_written = 0usize;
+    for raw in dex_buffers {
+        if let Ok(dex) = DexFile::parse(raw) {
+            for i in 0..dex.class_count().min(max_classes_per_dex) {
+                if let Ok(outline) = dex.class_outline(i) {
+                    let mut cls = decompile_class(&dex, &outline, budget);
+                    cls.methods = cls
+                        .methods
+                        .into_iter()
+                        .map(|m| verify_and_heal_method(m, None))
+                        .collect();
+                    let java_src = emit_recompilable_java_unit(&dex, &outline, &cls);
+                    let rel = cls.java_name.replace('.', "/").replace('$', "_");
+                    if let Ok(dest) = sanitize_export_path(java_dir, &format!("{rel}.java")) {
+                        if let Some(p) = dest.parent() {
+                            fs::create_dir_all(p)?;
+                        }
+                        fs::write(dest, java_src)?;
+                        classes_written += 1;
+                    }
+                    if let Some(s_dir) = smali_dir {
+                        let mut smali_all = String::new();
+                        for m in &cls.methods {
+                            if !m.data.smali.is_empty() {
+                                smali_all.push_str(&m.data.smali);
+                                smali_all.push('\n');
+                            }
+                        }
+                        if !smali_all.is_empty() {
+                            if let Ok(s_dest) = sanitize_export_path(s_dir, &format!("{rel}.smali"))
+                            {
+                                if let Some(p) = s_dest.parent() {
+                                    fs::create_dir_all(p)?;
+                                }
+                                fs::write(s_dest, smali_all)?;
+                                smali_written += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok((classes_written, smali_written))
+}
+
+fn export_native_cpp_tree(
+    cpp_dir: &Path,
+    lib_buffers: &[(String, Vec<u8>)],
+    jni_xrefs: &[JniXref],
+    budget: &BudgetConfig,
+) -> std::io::Result<usize> {
+    if lib_buffers.is_empty() {
+        return Ok(0);
+    }
+    let mut written = 0usize;
+    let mut cmake_all = String::from(
+        "cmake_minimum_required(VERSION 3.22.1)\nproject(\"dedex_native\" C)\nset(CMAKE_C_STANDARD 99)\nset(CMAKE_C_STANDARD_REQUIRED ON)\n\n",
+    );
+    for (lib_name, buf) in lib_buffers {
+        if let Ok(elf) = ElfFile::parse(buf) {
+            let mut fns: Vec<(NativeFunctionHir, Option<String>)> = Vec::new();
+            for sym in elf
+                .dynamic_symbols
+                .iter()
+                .filter(|s| s.is_defined && s.is_function)
+                .take(200)
+            {
+                let sig = jni_xrefs
+                    .iter()
+                    .find(|x| x.matched_symbol.as_deref() == Some(sym.name.as_str()))
+                    .map(|x| x.c_signature.clone());
+                let art = decompile_native_symbol(&elf, sym, sig.as_deref(), budget);
+                fns.push((art.data, sig));
+            }
+            if fns.is_empty() {
+                continue;
+            }
+            fs::create_dir_all(cpp_dir)?;
+            let refs: Vec<(&NativeFunctionHir, Option<&str>)> =
+                fns.iter().map(|(h, s)| (h, s.as_deref())).collect();
+            let proj = emit_cmake_jni_project(lib_name, &refs);
+            let stem = lib_name
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(lib_name)
+                .trim_start_matches("lib")
+                .trim_end_matches(".so");
+            let c_stem = sanitize_c_identifier(if stem.is_empty() {
+                "dedex_native"
+            } else {
+                stem
+            });
+            fs::write(cpp_dir.join("jni_stubs.h"), &proj.jni_stubs_h)?;
+            fs::write(cpp_dir.join(format!("{c_stem}.c")), &proj.source_c)?;
+            cmake_all.push_str(&format!(
+                "add_library({c_stem} SHARED {c_stem}.c)\ntarget_include_directories({c_stem} PRIVATE ${{CMAKE_CURRENT_SOURCE_DIR}})\n"
+            ));
+            written += 1;
+        }
+    }
+    if written > 0 {
+        fs::write(cpp_dir.join("CMakeLists.txt"), cmake_all)?;
+    }
+    Ok(written)
+}
+
+/// Decompiles all loaded DEX classes, Smali units, native `.so` C99/CMake files, manifest, and hybrid report.
+#[allow(clippy::too_many_arguments)]
+pub fn decompile_whole_package(
+    out_root: &Path,
+    manifest: Option<&ManifestSummary>,
+    hybrid: &HybridReport,
+    dex_buffers: &[Vec<u8>],
+    lib_buffers: &[(String, Vec<u8>)],
+    jni_xrefs: &[JniXref],
+    budget: &BudgetConfig,
+) -> std::io::Result<WholeDecompileStats> {
+    let java_dir = out_root.join("java");
+    let smali_dir = out_root.join("smali");
+    let native_dir = out_root.join("native");
+    fs::create_dir_all(&java_dir)?;
+
+    let (classes_written, smali_written) =
+        export_dex_classes(&java_dir, Some(&smali_dir), dex_buffers, 10_000, budget)?;
+    let native_libs_written = export_native_cpp_tree(&native_dir, lib_buffers, jni_xrefs, budget)?;
+
+    if let Some(mf) = manifest {
+        if !mf.xml_text.is_empty() {
+            fs::write(out_root.join("AndroidManifest.xml"), &mf.xml_text)?;
+        }
+    }
+    let hybrid_json = serde_json::to_string_pretty(hybrid).unwrap_or_else(|_| "{}".to_string());
+    fs::write(out_root.join("hybrid_report.json"), hybrid_json)?;
+
+    Ok(WholeDecompileStats {
+        classes_written,
+        smali_written,
+        native_libs_written,
+    })
+}
+
 /// Exports a buildable Android Studio / Gradle project layout from loaded DEX and `.so` buffers.
 pub fn export_gradle_project(
     out_root: &Path,
@@ -72,77 +231,10 @@ pub fn export_gradle_project(
         "rootProject.name = \"DeDexExport\"\ninclude(\":app\")\n",
     )?;
 
-    let mut exported = 0usize;
-    for raw in dex_buffers {
-        if let Ok(dex) = DexFile::parse(raw) {
-            for i in 0..dex.class_count().min(200) {
-                if let Ok(outline) = dex.class_outline(i) {
-                    let cls = decompile_class(&dex, &outline, budget);
-                    let java_src = emit_recompilable_java_unit(&dex, &outline, &cls);
-                    let rel = cls.java_name.replace('.', "/").replace('$', "_");
-                    let dest = java_dir.join(format!("{rel}.java"));
-                    if let Some(p) = dest.parent() {
-                        fs::create_dir_all(p)?;
-                    }
-                    fs::write(dest, java_src)?;
-                    exported += 1;
-                }
-            }
-        }
-    }
-
-    let mut has_native_cmake = false;
-    if !lib_buffers.is_empty() {
-        let cpp_dir = main_dir.join("cpp");
-        let mut cmake_all = String::from(
-            "cmake_minimum_required(VERSION 3.22.1)\nproject(\"dedex_native\" C)\nset(CMAKE_C_STANDARD 99)\nset(CMAKE_C_STANDARD_REQUIRED ON)\n\n",
-        );
-        for (lib_name, buf) in lib_buffers {
-            if let Ok(elf) = ElfFile::parse(buf) {
-                let mut fns: Vec<(NativeFunctionHir, Option<String>)> = Vec::new();
-                for sym in elf
-                    .dynamic_symbols
-                    .iter()
-                    .filter(|s| s.is_defined && s.is_function)
-                    .take(100)
-                {
-                    let sig = jni_xrefs
-                        .iter()
-                        .find(|x| x.matched_symbol.as_deref() == Some(sym.name.as_str()))
-                        .map(|x| x.c_signature.clone());
-                    let art = decompile_native_symbol(&elf, sym, sig.as_deref(), budget);
-                    fns.push((art.data, sig));
-                }
-                if fns.is_empty() {
-                    continue;
-                }
-                fs::create_dir_all(&cpp_dir)?;
-                let refs: Vec<(&NativeFunctionHir, Option<&str>)> =
-                    fns.iter().map(|(h, s)| (h, s.as_deref())).collect();
-                let proj = emit_cmake_jni_project(lib_name, &refs);
-                let stem = lib_name
-                    .rsplit(['/', '\\'])
-                    .next()
-                    .unwrap_or(lib_name)
-                    .trim_start_matches("lib")
-                    .trim_end_matches(".so");
-                let c_stem = sanitize_c_identifier(if stem.is_empty() {
-                    "dedex_native"
-                } else {
-                    stem
-                });
-                fs::write(cpp_dir.join("jni_stubs.h"), &proj.jni_stubs_h)?;
-                fs::write(cpp_dir.join(format!("{c_stem}.c")), &proj.source_c)?;
-                cmake_all.push_str(&format!(
-                    "add_library({c_stem} SHARED {c_stem}.c)\ntarget_include_directories({c_stem} PRIVATE ${{CMAKE_CURRENT_SOURCE_DIR}})\n"
-                ));
-                has_native_cmake = true;
-            }
-        }
-        if has_native_cmake {
-            fs::write(cpp_dir.join("CMakeLists.txt"), cmake_all)?;
-        }
-    }
+    let (exported, _) = export_dex_classes(&java_dir, None, dex_buffers, 200, budget)?;
+    let cpp_dir = main_dir.join("cpp");
+    let native_cnt = export_native_cpp_tree(&cpp_dir, lib_buffers, jni_xrefs, budget)?;
+    let has_native_cmake = native_cnt > 0;
 
     let native_gradle_block = if has_native_cmake {
         "\n    externalNativeBuild {\n        cmake {\n            path \"src/main/cpp/CMakeLists.txt\"\n        }\n    }"

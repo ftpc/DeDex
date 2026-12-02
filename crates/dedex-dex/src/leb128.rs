@@ -94,6 +94,22 @@ pub fn decode_mutf8(bytes: &[u8]) -> String {
             let b = bytes[i + 1];
             let c = bytes[i + 2];
             let cp = (((a & 0x0f) as u32) << 12) | (((b & 0x3f) as u32) << 6) | ((c & 0x3f) as u32);
+            if (0xD800..=0xDBFF).contains(&cp)
+                && i + 5 < bytes.len()
+                && (bytes[i + 3] & 0xf0) == 0xe0
+            {
+                let d = bytes[i + 3];
+                let e = bytes[i + 4];
+                let f = bytes[i + 5];
+                let cp2 =
+                    (((d & 0x0f) as u32) << 12) | (((e & 0x3f) as u32) << 6) | ((f & 0x3f) as u32);
+                if (0xDC00..=0xDFFF).contains(&cp2) {
+                    let combined = 0x10000 + (((cp - 0xD800) << 10) | (cp2 - 0xDC00));
+                    out.push(char::from_u32(combined).unwrap_or(char::REPLACEMENT_CHARACTER));
+                    i += 6;
+                    continue;
+                }
+            }
             out.push(char::from_u32(cp).unwrap_or(char::REPLACEMENT_CHARACTER));
             i += 3;
         } else {

@@ -155,6 +155,7 @@ pub fn resolve_jni_xrefs(
                 let is_static = m.access_flags.has(AccessFlags::STATIC);
 
                 let mut matched = None;
+                let mut short_fallback = None;
                 for (lib_name, elf) in libs {
                     for exp in elf.jni_exports() {
                         if exp.name == overloaded_sym {
@@ -165,24 +166,35 @@ pub fn resolve_jni_xrefs(
                                 JniBindingKind::StaticOverloadedExport,
                             ));
                             break;
-                        } else if exp.name == short_sym {
-                            matched = Some((
+                        } else if exp.name == short_sym && short_fallback.is_none() {
+                            short_fallback = Some((
                                 (*lib_name).to_string(),
                                 exp.name.clone(),
                                 exp.addr,
                                 JniBindingKind::StaticExport,
                             ));
-                            break;
                         }
                     }
                     if matched.is_some() {
                         break;
                     }
                 }
+                if matched.is_none() {
+                    matched = short_fallback;
+                }
+
+                let method_in_onload_lib = has_jni_onload
+                    && libs.iter().any(|(_, elf)| {
+                        elf.jni_exports().iter().any(|s| s.name == "JNI_OnLoad")
+                            && elf
+                                .as_bytes()
+                                .windows(mref.name.len())
+                                .any(|w| w == mref.name.as_bytes())
+                    });
 
                 let (matched_lib, matched_symbol, matched_addr, binding_kind) = match matched {
                     Some((lib, sym, addr, kind)) => (Some(lib), Some(sym), Some(addr), kind),
-                    None if has_jni_onload => {
+                    None if method_in_onload_lib => {
                         (None, None, None, JniBindingKind::DynamicRegisterNatives)
                     }
                     None => (None, None, None, JniBindingKind::Unresolved),

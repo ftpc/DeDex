@@ -1,8 +1,8 @@
 //! SSA-based Dalvik IR (DIR) lifter.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
-use dedex_dex::DexFile;
+use dedex_dex::{CodeItem, DexFile, EncodedMethod};
 use serde::{Deserialize, Serialize};
 
 use crate::cfg::ControlFlowGraph;
@@ -142,6 +142,17 @@ pub enum SsaRhs {
         src: SsaId,
     },
     CaughtException,
+    Param {
+        name: String,
+        ty: String,
+    },
+    Phi(Vec<(usize, SsaId)>),
+    FilledNewArray {
+        ty: String,
+        args: Vec<SsaId>,
+    },
+    MethodHandle(u32),
+    MethodType(u32),
 }
 
 fn alloc_var(reg: u16, map: &mut HashMap<u16, SsaId>, next: &mut u32) -> SsaId {
@@ -164,14 +175,116 @@ fn read_var(reg: u16, map: &mut HashMap<u16, SsaId>, next: &mut u32) -> SsaId {
 
 /// Lifts a Dalvik `ControlFlowGraph` into SSA Dalvik IR.
 pub fn lift_to_ssa(cfg: &ControlFlowGraph, dex: &DexFile<'_>) -> SsaMethod {
+    lift_to_ssa_with_params(cfg, dex, None, None)
+}
+
+/// Lifts a Dalvik `ControlFlowGraph` into SSA Dalvik IR with parameter binding and Phi insertion.
+pub fn lift_to_ssa_with_params(
+    cfg: &ControlFlowGraph,
+    dex: &DexFile<'_>,
+    code_item: Option<&CodeItem>,
+    method: Option<&EncodedMethod>,
+) -> SsaMethod {
     let mut next_id: u32 = 0;
-    let mut reg_map: HashMap<u16, SsaId> = HashMap::new();
-    let mut last_invoke_result: Option<SsaRhs> = None;
+    let mut exit_maps: Vec<Option<HashMap<u16, SsaId>>> = vec![None; cfg.blocks.len()];
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); cfg.blocks.len()];
+    for b in &cfg.blocks {
+        for &s in &b.succs {
+            if s < preds.len() {
+                preds[s].push(b.id);
+            }
+        }
+        for &s in &b.exception_succs {
+            if s < preds.len() {
+                preds[s].push(b.id);
+            }
+        }
+    }
 
     let mut ssa_blocks = Vec::with_capacity(cfg.blocks.len());
 
     for block in &cfg.blocks {
         let mut stmts = Vec::new();
+        let mut reg_map: HashMap<u16, SsaId> = HashMap::new();
+        let mut last_invoke_result: Option<SsaRhs> = None;
+
+        if block.id == 0 {
+            if let (Some(ci), Some(m)) = (code_item, method) {
+                if let Ok(mref) = dex.method_ref(m.method_idx) {
+                    let mut p_reg = ci.registers_size.saturating_sub(ci.ins_size);
+                    if !m.access_flags.has(dedex_core::AccessFlags::STATIC) {
+                        let d = alloc_var(p_reg, &mut reg_map, &mut next_id);
+                        stmts.push(SsaStmt {
+                            offset: block.start_offset,
+                            kind: SsaStmtKind::Assign {
+                                dst: d,
+                                rhs: SsaRhs::Param {
+                                    name: "this".to_string(),
+                                    ty: mref.class_desc.clone(),
+                                },
+                            },
+                        });
+                        p_reg = p_reg.saturating_add(1);
+                    }
+                    for (i, p_ty) in mref.params.iter().enumerate() {
+                        let d = alloc_var(p_reg, &mut reg_map, &mut next_id);
+                        stmts.push(SsaStmt {
+                            offset: block.start_offset,
+                            kind: SsaStmtKind::Assign {
+                                dst: d,
+                                rhs: SsaRhs::Param {
+                                    name: format!("p{i}"),
+                                    ty: p_ty.clone(),
+                                },
+                            },
+                        });
+                        let width = if matches!(p_ty.as_str(), "J" | "D") {
+                            2
+                        } else {
+                            1
+                        };
+                        p_reg = p_reg.saturating_add(width);
+                    }
+                }
+            }
+        } else {
+            let ready_preds: Vec<(usize, &HashMap<u16, SsaId>)> = preds[block.id]
+                .iter()
+                .filter_map(|&pid| {
+                    exit_maps
+                        .get(pid)
+                        .and_then(|m| m.as_ref())
+                        .map(|m| (pid, m))
+                })
+                .collect();
+            if ready_preds.len() == 1 {
+                reg_map = ready_preds[0].1.clone();
+            } else if ready_preds.len() > 1 {
+                let mut all_regs: BTreeMap<u16, Vec<(usize, SsaId)>> = BTreeMap::new();
+                for &(pid, pmap) in &ready_preds {
+                    for (&r, &sid) in pmap {
+                        all_regs.entry(r).or_default().push((pid, sid));
+                    }
+                }
+                for (r, incoming) in all_regs {
+                    if let Some(&(_, first)) = incoming.first() {
+                        if incoming.iter().all(|&(_, id)| id == first) {
+                            reg_map.insert(r, first);
+                        } else {
+                            let d = alloc_var(r, &mut reg_map, &mut next_id);
+                            stmts.push(SsaStmt {
+                                offset: block.start_offset,
+                                kind: SsaStmtKind::Assign {
+                                    dst: d,
+                                    rhs: SsaRhs::Phi(incoming),
+                                },
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
         for insn in &block.insns {
             let off = insn.offset;
             match &insn.kind {
@@ -554,6 +667,43 @@ pub fn lift_to_ssa(cfg: &ControlFlowGraph, dex: &DexFile<'_>) -> SsaMethod {
                         },
                     });
                 }
+                InsnKind::FilledNewArray { type_idx, args } => {
+                    let ty = dex
+                        .type_desc(*type_idx)
+                        .unwrap_or_else(|_| format!("type#{type_idx}"));
+                    let arg_ids: Vec<SsaId> = args
+                        .iter()
+                        .map(|r| read_var(*r, &mut reg_map, &mut next_id))
+                        .collect();
+                    last_invoke_result = Some(SsaRhs::FilledNewArray { ty, args: arg_ids });
+                }
+                InsnKind::FillArrayData { reg, .. } => {
+                    let r = read_var(*reg, &mut reg_map, &mut next_id);
+                    stmts.push(SsaStmt {
+                        offset: off,
+                        kind: SsaStmtKind::RawComment(format!("fill-array-data v{r}")),
+                    });
+                }
+                InsnKind::ConstMethodHandle { dst, handle_idx } => {
+                    let d = alloc_var(*dst, &mut reg_map, &mut next_id);
+                    stmts.push(SsaStmt {
+                        offset: off,
+                        kind: SsaStmtKind::Assign {
+                            dst: d,
+                            rhs: SsaRhs::MethodHandle(*handle_idx),
+                        },
+                    });
+                }
+                InsnKind::ConstMethodType { dst, proto_idx } => {
+                    let d = alloc_var(*dst, &mut reg_map, &mut next_id);
+                    stmts.push(SsaStmt {
+                        offset: off,
+                        kind: SsaStmtKind::Assign {
+                            dst: d,
+                            rhs: SsaRhs::MethodType(*proto_idx),
+                        },
+                    });
+                }
                 InsnKind::Switch { .. } | InsnKind::Unknown { .. } => {
                     stmts.push(SsaStmt {
                         offset: off,
@@ -562,6 +712,7 @@ pub fn lift_to_ssa(cfg: &ControlFlowGraph, dex: &DexFile<'_>) -> SsaMethod {
                 }
             }
         }
+        exit_maps[block.id] = Some(reg_map);
         ssa_blocks.push(SsaBlock {
             id: block.id,
             start_offset: block.start_offset,

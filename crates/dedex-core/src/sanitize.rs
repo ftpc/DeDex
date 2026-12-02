@@ -21,17 +21,23 @@ pub fn sanitize_export_path(root: &Path, untrusted_rel: &str) -> Result<PathBuf>
         if seg == ".." {
             return Err(DedexError::PathTraversal(untrusted_rel.to_string()));
         }
-        let stem = seg.split('.').next().unwrap_or(seg).to_ascii_uppercase();
+        let safe_seg: String = seg
+            .chars()
+            .map(|c| match c {
+                '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\0' => '_',
+                _ => c,
+            })
+            .collect();
+        let safe_seg = safe_seg.trim_end_matches(['.', ' ']);
+        let safe_seg = if safe_seg.is_empty() { "_" } else { safe_seg };
+        let stem = safe_seg
+            .split('.')
+            .next()
+            .unwrap_or(safe_seg)
+            .to_ascii_uppercase();
         if WINDOWS_RESERVED.contains(&stem.as_str()) {
-            clean.push(format!("_{seg}"));
+            clean.push(format!("_{safe_seg}"));
         } else {
-            let safe_seg: String = seg
-                .chars()
-                .map(|c| match c {
-                    '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\0' => '_',
-                    _ => c,
-                })
-                .collect();
             clean.push(safe_seg);
         }
     }

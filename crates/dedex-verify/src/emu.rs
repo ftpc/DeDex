@@ -20,6 +20,8 @@ pub struct EmuOutcome {
     pub return_value: Option<EmuValue>,
     pub steps_executed: usize,
     pub unfolded_strings: Vec<String>,
+    #[serde(default)]
+    pub hit_unsupported: bool,
 }
 
 /// Zero-capability Dalvik micro-emulator with deterministic fuel/step limit.
@@ -136,11 +138,26 @@ impl DalvikMicroEmulator {
                     }
                     pc_idx += 1;
                 }
+                InsnKind::Unary { op, dst, src } => {
+                    let v = as_int(regs.get(src));
+                    let res = match *op {
+                        "-" => v.wrapping_neg(),
+                        "~" => !v,
+                        "(int)" => (v as i32) as i64,
+                        "(byte)" => (v as i8) as i64,
+                        "(char)" => (v as u16) as i64,
+                        "(short)" => (v as i16) as i64,
+                        _ => v,
+                    };
+                    regs.insert(*dst, EmuValue::Int(res));
+                    pc_idx += 1;
+                }
                 InsnKind::ReturnVoid => {
                     return Ok(EmuOutcome {
                         return_value: None,
                         steps_executed: steps,
                         unfolded_strings,
+                        hit_unsupported: false,
                     });
                 }
                 InsnKind::Return { reg, .. } => {
@@ -148,6 +165,7 @@ impl DalvikMicroEmulator {
                         return_value: Some(regs.get(reg).cloned().unwrap_or(EmuValue::Null)),
                         steps_executed: steps,
                         unfolded_strings,
+                        hit_unsupported: false,
                     });
                 }
                 _ => {
@@ -156,6 +174,7 @@ impl DalvikMicroEmulator {
                         return_value: None,
                         steps_executed: steps,
                         unfolded_strings,
+                        hit_unsupported: true,
                     });
                 }
             }
@@ -165,6 +184,7 @@ impl DalvikMicroEmulator {
             return_value: None,
             steps_executed: steps,
             unfolded_strings,
+            hit_unsupported: false,
         })
     }
 }

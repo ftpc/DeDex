@@ -62,6 +62,8 @@ pub fn structure_ssa_regions(ssa: &SsaMethod, tries: &[TryItem]) -> StructuredRe
         }
     }
 
+    let mut pending_try: Option<(u32, Vec<StructuredRegion>)> = None;
+
     let mut idx = 0;
     while idx < ssa.blocks.len() {
         if !visited.insert(idx) {
@@ -70,10 +72,13 @@ pub fn structure_ssa_regions(ssa: &SsaMethod, tries: &[TryItem]) -> StructuredRe
         }
         let block = &ssa.blocks[idx];
 
-        let in_try = tries.iter().any(|t| {
-            block.start_offset >= t.start_addr
-                && block.start_offset < t.start_addr.saturating_add(t.insn_count as u32)
-        });
+        let active_try_start = tries
+            .iter()
+            .find(|t| {
+                block.start_offset >= t.start_addr
+                    && block.start_offset < t.start_addr.saturating_add(t.insn_count as u32)
+            })
+            .map(|t| t.start_addr);
 
         let last_cond = block.stmts.last().and_then(|s| match &s.kind {
             SsaStmtKind::CondBranch {
@@ -158,16 +163,40 @@ pub fn structure_ssa_regions(ssa: &SsaMethod, tries: &[TryItem]) -> StructuredRe
             StructuredRegion::Block(block.stmts.clone())
         };
 
-        if in_try {
-            regions.push(StructuredRegion::TryCatch {
-                try_body: Box::new(region),
-                catch_blocks: vec![("Throwable".to_string(), StructuredRegion::Block(Vec::new()))],
-            });
-        } else {
-            regions.push(region);
+        match (pending_try.as_mut(), active_try_start) {
+            (Some((cur_start, buf)), Some(t_start)) if *cur_start == t_start => {
+                buf.push(region);
+            }
+            (Some((_, buf)), new_try) => {
+                let flushed = std::mem::take(buf);
+                regions.push(StructuredRegion::TryCatch {
+                    try_body: Box::new(StructuredRegion::Seq(flushed)),
+                    catch_blocks: vec![(
+                        "Throwable".to_string(),
+                        StructuredRegion::Block(Vec::new()),
+                    )],
+                });
+                pending_try = new_try.map(|ts| (ts, vec![region.clone()]));
+                if new_try.is_none() {
+                    regions.push(region);
+                }
+            }
+            (None, Some(t_start)) => {
+                pending_try = Some((t_start, vec![region]));
+            }
+            (None, None) => {
+                regions.push(region);
+            }
         }
 
         idx += 1;
+    }
+
+    if let Some((_, buf)) = pending_try {
+        regions.push(StructuredRegion::TryCatch {
+            try_body: Box::new(StructuredRegion::Seq(buf)),
+            catch_blocks: vec![("Throwable".to_string(), StructuredRegion::Block(Vec::new()))],
+        });
     }
 
     StructuredRegion::Seq(regions)

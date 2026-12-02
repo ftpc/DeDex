@@ -6,6 +6,7 @@
 # DeDex runtime outputs & local corpus
 /dedex_out/
 /dedex_export_gradle/
+/dedex_tools/
 /.dedex/
 
 # OS & editor files

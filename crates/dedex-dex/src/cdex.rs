@@ -37,6 +37,80 @@ impl CdexHeaderExt {
     }
 }
 
+/// Decoded Compact DEX (`cdex`) `code_item` header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CdexCodeHeader {
+    pub registers_size: u16,
+    pub ins_size: u16,
+    pub outs_size: u16,
+    pub tries_size: usize,
+    pub insns_size: usize,
+    pub insns_start: usize,
+}
+
+/// Parses a Compact DEX (`cdex`) `code_item` header (including optional preheaders before `off`).
+pub fn parse_cdex_code_item_header(data: &[u8], off: usize) -> Result<CdexCodeHeader> {
+    if off + 4 > data.len() {
+        return Err(DedexError::BoundsExceeded {
+            context: "CDEX code_item",
+            offset: off,
+            needed: 4,
+        });
+    }
+    let r16 = |p: usize| u16::from_le_bytes([data[p], data[p + 1]]);
+    let fields = r16(off);
+    let insns_count_and_flags = r16(off + 2);
+
+    let mut registers_size = (fields >> 12) & 0x0f;
+    let mut ins_size = (fields >> 8) & 0x0f;
+    let mut outs_size = (fields >> 4) & 0x0f;
+    let mut tries_size = (fields & 0x0f) as usize;
+    let mut insns_size = (insns_count_and_flags >> 5) as usize;
+    let preheader_flags = insns_count_and_flags & 0x1f;
+
+    let mut pre = off;
+    let mut pop_pre = || -> Result<u16> {
+        if pre < 2 {
+            return Err(DedexError::BoundsExceeded {
+                context: "CDEX code_item preheader",
+                offset: 0,
+                needed: 2,
+            });
+        }
+        pre -= 2;
+        Ok(r16(pre))
+    };
+
+    if preheader_flags & 0x01 != 0 {
+        registers_size = registers_size.saturating_add(pop_pre()?);
+    }
+    if preheader_flags & 0x02 != 0 {
+        ins_size = ins_size.saturating_add(pop_pre()?);
+    }
+    if preheader_flags & 0x04 != 0 {
+        outs_size = outs_size.saturating_add(pop_pre()?);
+    }
+    if preheader_flags & 0x08 != 0 {
+        tries_size = tries_size.saturating_add(pop_pre()? as usize);
+    }
+    if preheader_flags & 0x10 != 0 {
+        let lo = pop_pre()? as usize;
+        let hi = pop_pre()? as usize;
+        insns_size = insns_size.saturating_add(lo | (hi << 16));
+    }
+    // In Compact DEX, `fields >> 12` encodes (registers_size - ins_size).
+    registers_size = registers_size.saturating_add(ins_size);
+
+    Ok(CdexCodeHeader {
+        registers_size,
+        ins_size,
+        outs_size,
+        tries_size,
+        insns_size,
+        insns_start: off + 4,
+    })
+}
+
 /// Maps ART/ODEX quickened Dalvik opcodes back to standard Dalvik mnemonics.
 pub const fn unquicken_opcode_name(opcode: u8) -> Option<&'static str> {
     match opcode {
