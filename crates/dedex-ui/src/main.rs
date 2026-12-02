@@ -1083,6 +1083,28 @@ impl DedexApp {
             MarketplaceAction::Download(tool) => {
                 self.download_marketplace_tool(tool);
             }
+            MarketplaceAction::Delete(tool) => {
+                self.delete_marketplace_tool(tool);
+            }
+        }
+    }
+
+    fn delete_marketplace_tool(&mut self, tool: MarketplaceTool) {
+        let tool_dir = Path::new("dedex_tools").join(tool.id);
+        match std::fs::remove_dir_all(&tool_dir) {
+            Ok(()) => {
+                self.tool_downloads.remove(tool.id);
+                if self.active_decompiler == tool.name {
+                    self.active_decompiler = "DeDex".to_string();
+                }
+                if tool.id == "adb" && self.adb_path.contains("dedex_tools") {
+                    self.adb_path = "adb".to_string();
+                }
+                self.status_msg = format!("Deleted {} ({})", tool.name, tool_dir.display());
+            }
+            Err(e) => {
+                self.status_msg = format!("Failed to delete {}: {e}", tool.name);
+            }
         }
     }
 

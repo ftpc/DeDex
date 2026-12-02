@@ -146,6 +146,7 @@ pub fn installed_decompilers() -> Vec<&'static MarketplaceTool> {
 #[derive(Debug, Clone)]
 pub enum MarketplaceAction {
     Download(MarketplaceTool),
+    Delete(MarketplaceTool),
     OpenUrl(String),
 }
 
@@ -445,6 +446,25 @@ pub fn show_dialog(
                                                 action = Some(MarketplaceAction::OpenUrl(
                                                     tool.url.to_string(),
                                                 ));
+                                            }
+                                            if installed {
+                                                let del_btn = egui::Button::new(
+                                                    egui::RichText::new("🗑 Delete")
+                                                        .color(egui::Color32::WHITE)
+                                                        .strong(),
+                                                )
+                                                .fill(egui::Color32::from_rgb(207, 34, 46))
+                                                .rounding(5.0);
+                                                if ui
+                                                    .add(del_btn)
+                                                    .on_hover_text(format!(
+                                                        "Delete {}",
+                                                        tool_dir.display()
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    action = Some(MarketplaceAction::Delete(*tool));
+                                                }
                                             }
                                             if tool.is_decompiler && installed {
                                                 let is_active = active_decompiler == tool.name;
