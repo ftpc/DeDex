@@ -1,6 +1,7 @@
 //! Multi-tab integrated Terminal (DeDex CLI, CMD, PowerShell) & Android ADB runner.
 
 use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -29,6 +30,7 @@ impl TerminalKind {
     }
 
     /// Prompt prefix rendered inline like a real terminal.
+    #[allow(dead_code)]
     pub const fn prompt(self) -> &'static str {
         match self {
             Self::DedexCli => "dedex>",
@@ -44,8 +46,22 @@ impl TerminalKind {
 pub struct TerminalTab {
     pub title: String,
     pub kind: TerminalKind,
+    pub cwd: PathBuf,
     pub input: String,
     pub output: String,
+}
+
+impl TerminalTab {
+    /// VS Code-style prompt showing the active directory path.
+    pub fn prompt_text(&self) -> String {
+        let dir = self.cwd.display();
+        match self.kind {
+            TerminalKind::PowerShell => format!("PS {dir}>"),
+            TerminalKind::Cmd => format!("{dir}>"),
+            TerminalKind::DedexCli => format!("{dir} (dedex)>"),
+            TerminalKind::AdbShell => format!("{dir} (adb)>"),
+        }
+    }
 }
 
 /// Multi-tab bottom console state with Minimize / Maximize / Close controls.
@@ -99,9 +115,11 @@ impl ConsolePanelState {
                 "Android Debug Bridge (example: devices -l | logcat -d -t 50)\n"
             }
         };
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         self.tabs.push(TerminalTab {
             title,
             kind,
+            cwd,
             input: String::new(),
             output: banner.to_string(),
         });
@@ -133,28 +151,64 @@ impl ConsolePanelState {
             return;
         }
         let kind = tab.kind;
-        tab.output.push_str(&format!("\n> {cmd_text}\n"));
+        let prompt = tab.prompt_text();
+        tab.output.push_str(&format!("\n{prompt} {cmd_text}\n"));
         tab.input.clear();
+
+        if cmd_text.eq_ignore_ascii_case("cls") || cmd_text.eq_ignore_ascii_case("clear") {
+            tab.output.clear();
+            return;
+        }
+        if let Some(rest) = cmd_text
+            .strip_prefix("cd ")
+            .or_else(|| cmd_text.strip_prefix("Set-Location "))
+        {
+            let target = rest.trim().trim_matches('"');
+            if !target.is_empty() {
+                let candidate = if Path::new(target).is_absolute() {
+                    PathBuf::from(target)
+                } else {
+                    tab.cwd.join(target)
+                };
+                if let Ok(canon) = std::fs::canonicalize(&candidate) {
+                    if canon.is_dir() {
+                        // Strip \\?\ verbatim prefix on Windows for clean display
+                        let clean = canon
+                            .to_string_lossy()
+                            .strip_prefix(r"\\?\")
+                            .map(PathBuf::from)
+                            .unwrap_or(canon);
+                        tab.cwd = clean;
+                        return;
+                    }
+                }
+                tab.output.push_str(&format!(
+                    "The system cannot find the path specified: {target}\n"
+                ));
+                return;
+            }
+        }
 
         let tab_idx = self.active_tab;
         let tx = self.term_tx.clone();
         let adb = adb_path.to_string();
+        let cwd = tab.cwd.clone();
         self.pending += 1;
         std::thread::spawn(move || {
             let result = match kind {
-                TerminalKind::DedexCli => run_dedex_cli_command(&cmd_text),
-                TerminalKind::Cmd => run_shell("cmd", &["/C", &cmd_text]),
+                TerminalKind::DedexCli => run_dedex_cli_command(&cmd_text, &cwd),
+                TerminalKind::Cmd => run_shell_in_dir("cmd", &["/C", &cmd_text], &cwd),
                 TerminalKind::PowerShell => {
                     let effective = if cmd_text.starts_with("adb ") && adb != "adb" {
                         cmd_text.replacen("adb", &adb, 1)
                     } else {
                         cmd_text
                     };
-                    run_shell("powershell", &["-NoProfile", "-Command", &effective])
+                    run_shell_in_dir("powershell", &["-NoProfile", "-Command", &effective], &cwd)
                 }
                 TerminalKind::AdbShell => {
                     let args: Vec<&str> = cmd_text.split_whitespace().collect();
-                    run_shell(&adb, &args)
+                    run_shell_in_dir(&adb, &args, &cwd)
                 }
             };
             let _ = tx.send((tab_idx, result));
@@ -196,7 +250,7 @@ impl ConsolePanelState {
     }
 }
 
-fn run_dedex_cli_command(cmd_line: &str) -> String {
+fn run_dedex_cli_command(cmd_line: &str, cwd: &Path) -> String {
     let args: Vec<&str> = cmd_line.split_whitespace().collect();
     let exe = std::env::current_exe()
         .ok()
@@ -205,19 +259,27 @@ fn run_dedex_cli_command(cmd_line: &str) -> String {
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "dedex.exe".to_string());
 
-    match Command::new(&exe).args(&args).output() {
+    match Command::new(&exe).args(&args).current_dir(cwd).output() {
         Ok(out) => format_output(&out),
         Err(e) => format!("Failed to invoke {exe}: {e}"),
     }
 }
 
-/// Runs a shell or ADB/Gradle executable with a hard timeout so it never hangs the UI.
-pub fn run_shell_with_timeout(program: &str, args: &[&str], timeout: Duration) -> String {
+/// Runs a shell or ADB/Gradle executable in `cwd` with a hard timeout so it never hangs the UI.
+pub fn run_shell_with_timeout_in_dir(
+    program: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+    timeout: Duration,
+) -> String {
     let mut cmd = Command::new(program);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
 
@@ -294,7 +356,18 @@ pub fn run_shell_with_timeout(program: &str, args: &[&str], timeout: Duration) -
     combined
 }
 
+/// Runs a shell or ADB/Gradle executable with a hard timeout so it never hangs the UI.
+pub fn run_shell_with_timeout(program: &str, args: &[&str], timeout: Duration) -> String {
+    run_shell_with_timeout_in_dir(program, args, None, timeout)
+}
+
+/// Runs a shell or ADB/Gradle executable in a specific directory with a default 15s timeout.
+pub fn run_shell_in_dir(program: &str, args: &[&str], cwd: &Path) -> String {
+    run_shell_with_timeout_in_dir(program, args, Some(cwd), Duration::from_secs(15))
+}
+
 /// Runs a shell or ADB/Gradle executable with a default 15s timeout.
+#[allow(dead_code)]
 pub fn run_shell(program: &str, args: &[&str]) -> String {
     run_shell_with_timeout(program, args, Duration::from_secs(15))
 }
@@ -466,6 +539,28 @@ $dlg.Title = "Open Android Package, Binary, or Code/Text File"
 $dlg.Filter = "Android & Code Files (*.apk;*.aab;*.xapk;*.apks;*.apex;*.dex;*.cdex;*.vdex;*.oat;*.so;*.java;*.class;*.smali;*.xml;*.json;*.csv;*.html;*.txt;*.text)|*.apk;*.aab;*.xapk;*.apks;*.apex;*.dex;*.cdex;*.vdex;*.oat;*.so;*.java;*.class;*.smali;*.xml;*.json;*.csv;*.html;*.htm;*.txt;*.text;*.md;*.log;*.properties|All Files (*.*)|*.*"
 if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     Write-Output $dlg.FileName
+}
+"#;
+    let out = Command::new("powershell")
+        .args(["-NoProfile", "-STA", "-Command", script])
+        .output()
+        .ok()?;
+    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if path.is_empty() {
+        None
+    } else {
+        Some(path)
+    }
+}
+
+/// Opens the native Windows folder picker for Find in Files.
+pub fn pick_folder_windows() -> Option<String> {
+    let script = r#"
+Add-Type -AssemblyName System.Windows.Forms
+$dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+$dlg.Description = "Select Directory to Search"
+if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+    Write-Output $dlg.SelectedPath
 }
 "#;
     let out = Command::new("powershell")

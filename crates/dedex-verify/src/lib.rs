@@ -5,7 +5,7 @@ pub mod emu;
 pub mod healer;
 pub mod reverify;
 
-pub use emu::{DalvikMicroEmulator, EmuOutcome, EmuValue};
+pub use emu::{DalvikMicroEmulator, DebugStep, EmuOutcome, EmuValue};
 pub use healer::verify_and_heal_method;
 pub use reverify::{
     check_javac_recompilable, reverify_method_equivalence, verify_before_and_after_java,
@@ -27,6 +27,22 @@ mod tests {
         let emu = DalvikMicroEmulator::default();
         let out = emu.execute(&insns, &[]).expect("emu ok");
         assert_eq!(out.return_value, Some(EmuValue::Int(5)));
+    }
+
+    #[test]
+    fn test_micro_emulator_step_trace() {
+        let insns = decode_instructions(&[0x7012u16, 0x01d8u16, 0x0300u16, 0x010fu16], 100);
+        let emu = DalvikMicroEmulator::default();
+        let (out, trace) = emu
+            .execute_with_dex_trace(&insns, &[], None)
+            .expect("trace ok");
+        assert_eq!(out.return_value, Some(EmuValue::Int(10)));
+        assert_eq!(trace.len(), 3);
+        assert_eq!(trace[0].registers, vec![(0, EmuValue::Int(7))]);
+        assert_eq!(
+            trace[2].registers,
+            vec![(0, EmuValue::Int(7)), (1, EmuValue::Int(10))]
+        );
     }
 
     #[test]

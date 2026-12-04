@@ -24,6 +24,16 @@ struct SandboxHeap {
     statics: HashMap<String, EmuValue>,
 }
 
+/// Single step snapshot recorded during traced micro-emulation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DebugStep {
+    pub step_index: usize,
+    pub pc_idx: usize,
+    pub offset: u32,
+    pub insn_text: String,
+    pub registers: Vec<(u16, EmuValue)>,
+}
+
 /// Execution result from the sandboxed micro-emulator.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EmuOutcome {
@@ -67,6 +77,27 @@ impl DalvikMicroEmulator {
         initial_regs: &[(u16, EmuValue)],
         dex: Option<&DexFile<'_>>,
     ) -> Result<EmuOutcome> {
+        let (outcome, _) = self.execute_internal(insns, initial_regs, dex, false)?;
+        Ok(outcome)
+    }
+
+    /// Executes a decoded Dalvik instruction slice and records a step-by-step register trace.
+    pub fn execute_with_dex_trace(
+        &self,
+        insns: &[DecodedInsn],
+        initial_regs: &[(u16, EmuValue)],
+        dex: Option<&DexFile<'_>>,
+    ) -> Result<(EmuOutcome, Vec<DebugStep>)> {
+        self.execute_internal(insns, initial_regs, dex, true)
+    }
+
+    fn execute_internal(
+        &self,
+        insns: &[DecodedInsn],
+        initial_regs: &[(u16, EmuValue)],
+        dex: Option<&DexFile<'_>>,
+        record_trace: bool,
+    ) -> Result<(EmuOutcome, Vec<DebugStep>)> {
         let mut regs: HashMap<u16, EmuValue> = HashMap::new();
         for (r, v) in initial_regs {
             regs.insert(*r, v.clone());
@@ -82,6 +113,7 @@ impl DalvikMicroEmulator {
         let mut steps: usize = 0;
         let mut unfolded_strings = Vec::new();
         let mut heap = SandboxHeap::default();
+        let mut trace = Vec::new();
 
         while pc_idx < insns.len() {
             if steps >= self.max_steps {
@@ -99,6 +131,13 @@ impl DalvikMicroEmulator {
             steps += 1;
 
             let insn = &insns[pc_idx];
+            let step_pc = pc_idx;
+            let step_off = insn.offset;
+            let step_txt = if record_trace {
+                format!("{:?}", insn.kind)
+            } else {
+                String::new()
+            };
             match &insn.kind {
                 InsnKind::Nop => {
                     pc_idx += 1;
@@ -181,12 +220,15 @@ impl DalvikMicroEmulator {
                 }
                 InsnKind::NewInstance { dst, .. } => {
                     if heap.objects.len() >= 1024 {
-                        return Ok(EmuOutcome {
-                            return_value: None,
-                            steps_executed: steps,
-                            unfolded_strings,
-                            hit_unsupported: true,
-                        });
+                        return Ok((
+                            EmuOutcome {
+                                return_value: None,
+                                steps_executed: steps,
+                                unfolded_strings,
+                                hit_unsupported: true,
+                            },
+                            trace,
+                        ));
                     }
                     let id = heap.objects.len();
                     heap.objects.push(HashMap::new());
@@ -196,12 +238,15 @@ impl DalvikMicroEmulator {
                 InsnKind::NewArray { dst, len, .. } => {
                     let n = (as_int(regs.get(len)).max(0) as usize).min(4096);
                     if heap.arrays.len() >= 1024 {
-                        return Ok(EmuOutcome {
-                            return_value: None,
-                            steps_executed: steps,
-                            unfolded_strings,
-                            hit_unsupported: true,
-                        });
+                        return Ok((
+                            EmuOutcome {
+                                return_value: None,
+                                steps_executed: steps,
+                                unfolded_strings,
+                                hit_unsupported: true,
+                            },
+                            trace,
+                        ));
                     }
                     let id = heap.arrays.len();
                     heap.arrays.push(vec![EmuValue::Int(0); n]);
@@ -300,39 +345,81 @@ impl DalvikMicroEmulator {
                     pc_idx += 1;
                 }
                 InsnKind::ReturnVoid => {
-                    return Ok(EmuOutcome {
-                        return_value: None,
-                        steps_executed: steps,
-                        unfolded_strings,
-                        hit_unsupported: false,
-                    });
+                    if record_trace {
+                        trace.push(build_debug_step(steps, step_pc, step_off, step_txt, &regs));
+                    }
+                    return Ok((
+                        EmuOutcome {
+                            return_value: None,
+                            steps_executed: steps,
+                            unfolded_strings,
+                            hit_unsupported: false,
+                        },
+                        trace,
+                    ));
                 }
                 InsnKind::Return { reg, .. } => {
-                    return Ok(EmuOutcome {
-                        return_value: Some(regs.get(reg).cloned().unwrap_or(EmuValue::Null)),
-                        steps_executed: steps,
-                        unfolded_strings,
-                        hit_unsupported: false,
-                    });
+                    if record_trace {
+                        trace.push(build_debug_step(steps, step_pc, step_off, step_txt, &regs));
+                    }
+                    return Ok((
+                        EmuOutcome {
+                            return_value: Some(regs.get(reg).cloned().unwrap_or(EmuValue::Null)),
+                            steps_executed: steps,
+                            unfolded_strings,
+                            hit_unsupported: false,
+                        },
+                        trace,
+                    ));
                 }
                 _ => {
+                    if record_trace {
+                        trace.push(build_debug_step(steps, step_pc, step_off, step_txt, &regs));
+                    }
                     // Unsupported/external side-effecting instruction stops differential run safely
-                    return Ok(EmuOutcome {
-                        return_value: None,
-                        steps_executed: steps,
-                        unfolded_strings,
-                        hit_unsupported: true,
-                    });
+                    return Ok((
+                        EmuOutcome {
+                            return_value: None,
+                            steps_executed: steps,
+                            unfolded_strings,
+                            hit_unsupported: true,
+                        },
+                        trace,
+                    ));
                 }
+            }
+            if record_trace {
+                trace.push(build_debug_step(steps, step_pc, step_off, step_txt, &regs));
             }
         }
 
-        Ok(EmuOutcome {
-            return_value: None,
-            steps_executed: steps,
-            unfolded_strings,
-            hit_unsupported: false,
-        })
+        Ok((
+            EmuOutcome {
+                return_value: None,
+                steps_executed: steps,
+                unfolded_strings,
+                hit_unsupported: false,
+            },
+            trace,
+        ))
+    }
+}
+
+fn build_debug_step(
+    step_index: usize,
+    pc_idx: usize,
+    offset: u32,
+    insn_text: String,
+    regs: &HashMap<u16, EmuValue>,
+) -> DebugStep {
+    let mut registers: Vec<(u16, EmuValue)> = regs.iter().map(|(k, v)| (*k, v.clone())).collect();
+    registers.sort_by_key(|(k, _)| *k);
+    DebugStep {
+        step_index,
+        pc_idx,
+        offset,
+        insn_text,
+        registers,
     }
 }
 
