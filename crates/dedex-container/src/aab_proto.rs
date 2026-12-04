@@ -13,11 +13,11 @@ pub fn decode_aab_manifest_proto(data: &[u8]) -> Result<ManifestSummary> {
         });
     }
     let mut summary = ManifestSummary::default();
-    parse_xml_node(data, &mut summary)?;
+    parse_xml_node(data, &mut summary, 0)?;
     Ok(summary)
 }
 
-fn parse_xml_node(bytes: &[u8], summary: &mut ManifestSummary) -> Result<()> {
+fn parse_xml_node(bytes: &[u8], summary: &mut ManifestSummary, depth: usize) -> Result<()> {
     let mut cur = 0;
     while cur < bytes.len() {
         let tag = read_varint(bytes, &mut cur)?;
@@ -28,7 +28,7 @@ fn parse_xml_node(bytes: &[u8], summary: &mut ManifestSummary) -> Result<()> {
             (1, 2) => {
                 let len = read_varint(bytes, &mut cur)? as usize;
                 let end = cur.saturating_add(len).min(bytes.len());
-                parse_xml_element(&bytes[cur..end], summary)?;
+                parse_xml_element(&bytes[cur..end], summary, depth)?;
                 cur = end;
             }
             (_, 0) => {
@@ -46,7 +46,7 @@ fn parse_xml_node(bytes: &[u8], summary: &mut ManifestSummary) -> Result<()> {
     Ok(())
 }
 
-fn parse_xml_element(bytes: &[u8], summary: &mut ManifestSummary) -> Result<()> {
+fn parse_xml_element(bytes: &[u8], summary: &mut ManifestSummary, depth: usize) -> Result<()> {
     let mut cur = 0;
     let mut elem_name = String::new();
     let mut attrs: Vec<(String, String)> = Vec::new();
@@ -93,6 +93,8 @@ fn parse_xml_element(bytes: &[u8], summary: &mut ManifestSummary) -> Result<()> 
         }
     }
 
+    let mut comp_name: Option<String> = None;
+    let mut is_exported = false;
     for (k, v) in &attrs {
         match (elem_name.as_str(), k.as_str()) {
             ("manifest", "package") => summary.package_name = v.clone(),
@@ -101,16 +103,58 @@ fn parse_xml_element(bytes: &[u8], summary: &mut ManifestSummary) -> Result<()> 
             ("uses-sdk", "minSdkVersion") => summary.min_sdk = v.parse().ok(),
             ("uses-sdk", "targetSdkVersion") => summary.target_sdk = v.parse().ok(),
             ("uses-permission", "name") => summary.permissions.push(v.clone()),
-            ("activity" | "activity-alias", "name") => summary.activities.push(v.clone()),
-            ("service", "name") => summary.services.push(v.clone()),
-            ("receiver", "name") => summary.receivers.push(v.clone()),
-            ("provider", "name") => summary.providers.push(v.clone()),
+            ("application", "debuggable") => summary.debuggable = v == "true" || v == "1",
+            ("application", "allowBackup") => summary.allow_backup = Some(v == "true" || v == "1"),
+            ("activity" | "activity-alias", "name") => {
+                summary.activities.push(v.clone());
+                comp_name = Some(v.clone());
+            }
+            ("service", "name") => {
+                summary.services.push(v.clone());
+                comp_name = Some(v.clone());
+            }
+            ("receiver", "name") => {
+                summary.receivers.push(v.clone());
+                comp_name = Some(v.clone());
+            }
+            ("provider", "name") => {
+                summary.providers.push(v.clone());
+                comp_name = Some(v.clone());
+            }
+            ("activity" | "activity-alias" | "service" | "receiver" | "provider", "exported") => {
+                is_exported = v == "true" || v == "1";
+            }
             _ => {}
         }
     }
+    if is_exported {
+        if let Some(name) = comp_name {
+            summary.exported_components.push(name);
+        }
+    }
 
-    for child in children {
-        parse_xml_node(child, summary)?;
+    if !elem_name.is_empty() && summary.xml_text.len() < 262_144 {
+        let indent = "  ".repeat(depth);
+        summary.xml_text.push_str(&format!("{indent}<{elem_name}"));
+        for (k, v) in &attrs {
+            summary.xml_text.push_str(&format!(" {k}=\"{v}\""));
+        }
+        if children.is_empty() {
+            summary.xml_text.push_str(" />\n");
+        } else {
+            summary.xml_text.push_str(">\n");
+        }
+    }
+
+    for child in &children {
+        parse_xml_node(child, summary, depth + 1)?;
+    }
+
+    if !elem_name.is_empty() && !children.is_empty() && summary.xml_text.len() < 262_144 {
+        let indent = "  ".repeat(depth);
+        summary
+            .xml_text
+            .push_str(&format!("{indent}</{elem_name}>\n"));
     }
     Ok(())
 }

@@ -285,7 +285,13 @@ fn format_rhs(rhs: &SsaRhs) -> String {
             format!("invokedynamic#{call_site_idx}({})", format_args(args))
         }
         SsaRhs::Binary { op, lhs, rhs } => format!("v{lhs} {op} v{rhs}"),
-        SsaRhs::BinaryLit { op, lhs, lit } => format!("v{lhs} {op} {lit}"),
+        SsaRhs::BinaryLit { op, lhs, lit } => {
+            if *op == "rsub" {
+                format!("{lit} - v{lhs}")
+            } else {
+                format!("v{lhs} {op} {lit}")
+            }
+        }
         SsaRhs::Unary { op, src } => format!("{op}(v{src})"),
         SsaRhs::CaughtException => "/* caught */ exception".to_string(),
         SsaRhs::Param { name, .. } => name.clone(),

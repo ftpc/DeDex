@@ -106,7 +106,11 @@ impl DalvikMicroEmulator {
                 }
                 InsnKind::BinaryLit { op, dst, lhs, lit } => {
                     let l = as_int(regs.get(lhs));
-                    let res = eval_binop(op, l, *lit as i64);
+                    let res = if *op == "rsub" {
+                        (*lit as i64).wrapping_sub(l)
+                    } else {
+                        eval_binop(op, l, *lit as i64)
+                    };
                     regs.insert(*dst, EmuValue::Int(res));
                     pc_idx += 1;
                 }

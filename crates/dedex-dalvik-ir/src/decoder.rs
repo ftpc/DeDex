@@ -864,19 +864,7 @@ fn decode_one(insns: &[u16], pc: usize, w0: u16, op: u8) -> (&'static str, u32, 
         }
         0x90..=0xaf => {
             let w1 = u16_at(insns, pc + 1);
-            let sym = match (op - 0x90) % 11 {
-                0 => "+",
-                1 => "-",
-                2 => "*",
-                3 => "/",
-                4 => "%",
-                5 => "&",
-                6 => "|",
-                7 => "^",
-                8 => "<<",
-                9 => ">>",
-                _ => ">>>",
-            };
+            let sym = binop_sym(op - 0x90);
             (
                 "binop",
                 2,
@@ -889,19 +877,7 @@ fn decode_one(insns: &[u16], pc: usize, w0: u16, op: u8) -> (&'static str, u32, 
             )
         }
         0xb0..=0xcf => {
-            let sym = match (op - 0xb0) % 11 {
-                0 => "+",
-                1 => "-",
-                2 => "*",
-                3 => "/",
-                4 => "%",
-                5 => "&",
-                6 => "|",
-                7 => "^",
-                8 => "<<",
-                9 => ">>",
-                _ => ">>>",
-            };
+            let sym = binop_sym(op - 0xb0);
             (
                 "binop/2addr",
                 1,
@@ -916,7 +892,7 @@ fn decode_one(insns: &[u16], pc: usize, w0: u16, op: u8) -> (&'static str, u32, 
         0xd0..=0xd7 => {
             let sym = match op {
                 0xd0 => "+",
-                0xd1 => "-",
+                0xd1 => "rsub",
                 0xd2 => "*",
                 0xd3 => "/",
                 0xd4 => "%",
@@ -925,7 +901,11 @@ fn decode_one(insns: &[u16], pc: usize, w0: u16, op: u8) -> (&'static str, u32, 
                 _ => "^",
             };
             (
-                "binop/lit16",
+                if op == 0xd1 {
+                    "rsub-int"
+                } else {
+                    "binop/lit16"
+                },
                 2,
                 InsnKind::BinaryLit {
                     op: sym,
@@ -939,7 +919,7 @@ fn decode_one(insns: &[u16], pc: usize, w0: u16, op: u8) -> (&'static str, u32, 
             let w1 = u16_at(insns, pc + 1);
             let sym = match op {
                 0xd8 => "+",
-                0xd9 => "-",
+                0xd9 => "rsub",
                 0xda => "*",
                 0xdb => "/",
                 0xdc => "%",
@@ -951,7 +931,11 @@ fn decode_one(insns: &[u16], pc: usize, w0: u16, op: u8) -> (&'static str, u32, 
                 _ => ">>>",
             };
             (
-                "binop/lit8",
+                if op == 0xd9 {
+                    "rsub-int/lit8"
+                } else {
+                    "binop/lit8"
+                },
                 2,
                 InsnKind::BinaryLit {
                     op: sym,
@@ -1065,6 +1049,60 @@ fn decode_one(insns: &[u16], pc: usize, w0: u16, op: u8) -> (&'static str, u32, 
                 },
             )
         }
+        0x73 => ("return-void-no-barrier", 1, InsnKind::ReturnVoid),
+        0xe3..=0xe5 | 0xef..=0xf2 => (
+            dedex_dex::cdex::unquicken_opcode_name(op).unwrap_or("iget-quick"),
+            2,
+            InsnKind::InstanceGet {
+                dst: a4,
+                obj: b4,
+                field_idx: u16_at(insns, pc + 1) as u32,
+            },
+        ),
+        0xe6..=0xe8 | 0xeb..=0xee => (
+            dedex_dex::cdex::unquicken_opcode_name(op).unwrap_or("iput-quick"),
+            2,
+            InsnKind::InstancePut {
+                src: a4,
+                obj: b4,
+                field_idx: u16_at(insns, pc + 1) as u32,
+            },
+        ),
+        0xe9 => (
+            "invoke-virtual-quick",
+            3,
+            InsnKind::Invoke {
+                kind: InvokeKind::Virtual,
+                method_idx: u16_at(insns, pc + 1) as u32,
+                args: decode_35c_args(insns, pc, w0),
+            },
+        ),
+        0xea => (
+            "invoke-virtual/range-quick",
+            3,
+            InsnKind::Invoke {
+                kind: InvokeKind::Virtual,
+                method_idx: u16_at(insns, pc + 1) as u32,
+                args: decode_3rc_args(insns, pc, w0),
+            },
+        ),
         _ => ("unknown", 1, InsnKind::Unknown { raw_word: w0 }),
+    }
+}
+
+fn binop_sym(off: u8) -> &'static str {
+    let idx = if off < 22 { off % 11 } else { (off - 22) % 5 };
+    match idx {
+        0 => "+",
+        1 => "-",
+        2 => "*",
+        3 => "/",
+        4 => "%",
+        5 => "&",
+        6 => "|",
+        7 => "^",
+        8 => "<<",
+        9 => ">>",
+        _ => ">>>",
     }
 }

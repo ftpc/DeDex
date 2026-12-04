@@ -255,7 +255,12 @@ fn eval_rhs(env: &HashMap<SsaId, EmuValue>, dst: SsaId, rhs: &SsaRhs) -> Option<
         }
         SsaRhs::BinaryLit { op, lhs, lit } => {
             let l = as_int(env.get(lhs));
-            Some(EmuValue::Int(eval_binop(op, l, *lit as i64)))
+            let res = if *op == "rsub" {
+                (*lit as i64).wrapping_sub(l)
+            } else {
+                eval_binop(op, l, *lit as i64)
+            };
+            Some(EmuValue::Int(res))
         }
         SsaRhs::Unary { op, src } => {
             let v = as_int(env.get(src));

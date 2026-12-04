@@ -15,8 +15,7 @@ use dedex_agent::cve_scan::scan_rodata_advisories;
 use dedex_agent::playbook::{run_security_playbook, AuditFinding};
 use dedex_agent::{analyze_billing_and_entitlements, BillingEntitlementReport};
 use dedex_container::{
-    decode_aab_manifest_proto, decode_axml, inspect_signatures, LenientZip, ManifestSummary,
-    SignatureReport,
+    decode_axml, open_package_entries, LenientZip, ManifestSummary, SignatureReport,
 };
 use dedex_core::{
     detect_file_kind, sanitize_export_path, AndroidFileKind, BudgetConfig, ByteSource, IndexedItem,
@@ -54,7 +53,7 @@ use terminal::{
     ProgressMsg, TerminalKind,
 };
 
-const ICON_PNG: &[u8] = include_bytes!("../../../images/icon.png");
+const ICON_PNG: &[u8] = include_bytes!("../../../images/icon.gif");
 
 /// Visual badge for method verification & tier status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -593,6 +592,8 @@ pub struct DedexApp {
     tab_tx: mpsc::Sender<OpenClassTab>,
     tab_rx: mpsc::Receiver<OpenClassTab>,
     tab_loading: bool,
+    billing_tx: mpsc::Sender<BillingEntitlementReport>,
+    billing_rx: mpsc::Receiver<BillingEntitlementReport>,
     tool_downloads: HashMap<String, ToolDownloadState>,
 }
 
@@ -602,6 +603,7 @@ impl Default for DedexApp {
         let (prog_tx, prog_rx) = mpsc::channel();
         let (pkg_tx, pkg_rx) = mpsc::channel();
         let (tab_tx, tab_rx) = mpsc::channel();
+        let (billing_tx, billing_rx) = mpsc::channel();
         let corpus_count = FailureCorpus::load(Path::new(".dedex/failure_corpus.json"))
             .map(|c| c.entries.len())
             .unwrap_or(0);
@@ -673,6 +675,8 @@ impl Default for DedexApp {
             tab_tx,
             tab_rx,
             tab_loading: false,
+            billing_tx,
+            billing_rx,
             tool_downloads: HashMap::new(),
         }
     }
@@ -767,30 +771,16 @@ impl DedexApp {
                 | AndroidFileKind::Xapk
                 | AndroidFileKind::Apks
                 | AndroidFileKind::Apex => {
+                    loaded_archive_raw = Some(bytes.to_vec());
+                    if let Ok(bundle) = open_package_entries(bytes, &budget) {
+                        archive_files = bundle.archive_files;
+                        signatures = bundle.signatures;
+                        manifest = bundle.manifest;
+                        loaded_dex_buffers = bundle.dex_buffers;
+                        lib_buffers = bundle.so_buffers;
+                    }
                     if let Ok(zip) = LenientZip::parse(bytes) {
-                        loaded_archive_raw = Some(bytes.to_vec());
-                        archive_files = zip.entries().iter().map(|e| e.name.clone()).collect();
-                        signatures = inspect_signatures(bytes, &zip).ok();
-                        manifest = zip
-                            .find_entry("AndroidManifest.xml")
-                            .and_then(|e| zip.read_entry(e, &budget).ok())
-                            .and_then(|raw| decode_axml(&raw).ok())
-                            .or_else(|| {
-                                zip.find_entry("base/manifest/AndroidManifest.xml")
-                                    .and_then(|e| zip.read_entry(e, &budget).ok())
-                                    .and_then(|raw| decode_aab_manifest_proto(&raw).ok())
-                            });
                         hybrid = inspect_hybrid_apk(&zip, &budget);
-                        for entry in zip.dex_entries() {
-                            if let Ok(raw) = zip.read_entry(entry, &budget) {
-                                loaded_dex_buffers.push(raw);
-                            }
-                        }
-                        for entry in zip.native_lib_entries() {
-                            if let Ok(raw) = zip.read_entry(entry, &budget) {
-                                lib_buffers.push((entry.name.clone(), raw));
-                            }
-                        }
                     }
                 }
                 AndroidFileKind::Dex | AndroidFileKind::Cdex => {
@@ -1588,11 +1578,9 @@ impl DedexApp {
         let stem = Path::new(&p)
             .file_stem()
             .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
             .unwrap_or("app");
-        let safe_stem: String = stem
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-            .collect();
+        let safe_stem = sanitize_c_identifier(stem);
         let dir = format!("dedex_out/{safe_stem}_apktool");
         if !Path::new(&dir).is_dir() {
             self.status_msg = format!(
@@ -1618,11 +1606,9 @@ impl DedexApp {
         let stem = Path::new(&p)
             .file_stem()
             .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
             .unwrap_or("app");
-        let safe_stem: String = stem
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-            .collect();
+        let safe_stem = sanitize_c_identifier(stem);
         let apktool_dir = format!("dedex_out\\{safe_stem}_apktool");
         if !Path::new(&apktool_dir).exists() {
             self.status_msg = format!(
@@ -1631,12 +1617,15 @@ impl DedexApp {
             return;
         }
         let extra = self.signer_extra_args();
+        let ps_dir = apktool_dir.replace('\'', "''");
+        let ps_stem = safe_stem.replace('\'', "''");
         let ps = format!(
-            "$apktool = Get-ChildItem 'dedex_tools\\apktool' -Recurse -Filter '*.jar' -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName; \
+            "if (-not (Get-Command java -ErrorAction SilentlyContinue)) {{ throw 'Java (JDK/JRE) not found on PATH. Install Java 11+ first.' }}; \
+             $apktool = Get-ChildItem 'dedex_tools\\apktool' -Recurse -Filter '*.jar' -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName; \
              if (-not $apktool) {{ throw 'Apktool not installed. Download it from Plugins -> Marketplace.' }}; \
              New-Item -ItemType Directory -Force -Path 'dedex_out\\rebuilt','dedex_out\\signed' | Out-Null; \
-             $unsigned = 'dedex_out\\rebuilt\\{safe_stem}-unsigned.apk'; \
-             & java -jar $apktool b '{apktool_dir}' -o $unsigned; \
+             $unsigned = 'dedex_out\\rebuilt\\{ps_stem}-unsigned.apk'; \
+             & java -jar $apktool b '{ps_dir}' -o $unsigned; \
              if ($LASTEXITCODE -ne 0) {{ throw ('Apktool rebuild failed with exit code ' + $LASTEXITCODE) }}; \
              $signer = Get-ChildItem 'dedex_tools\\uber-apk-signer' -Recurse -Filter '*.jar' -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName; \
              if ($signer) {{ & java -jar $signer -a $unsigned -o 'dedex_out\\signed'{extra} }} else {{ Write-Output ('Rebuilt unsigned APK (install Uber APK Signer to auto-sign): ' + $unsigned) }}"
@@ -1655,11 +1644,24 @@ impl DedexApp {
         } else {
             self.adb_path.trim().to_string()
         };
+        let p = self.path_input.trim().trim_matches('"').to_string();
+        let stem = Path::new(&p)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("");
+        let safe_stem = if stem.is_empty() {
+            String::new()
+        } else {
+            sanitize_c_identifier(stem).replace('\'', "''")
+        };
+        let ps_adb = adb.replace('\'', "''");
         let ps = format!(
-            "$apk = Get-ChildItem 'dedex_out\\signed' -Filter '*.apk' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1 -ExpandProperty FullName; \
+            "$apk = if ('{safe_stem}' -ne '') {{ Get-ChildItem 'dedex_out\\signed' -Filter '{safe_stem}*.apk' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1 -ExpandProperty FullName }}; \
+             if (-not $apk) {{ $apk = Get-ChildItem 'dedex_out\\signed' -Filter '*.apk' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1 -ExpandProperty FullName }}; \
              if (-not $apk) {{ throw 'No signed APK found in dedex_out\\signed\\.' }}; \
              Write-Output ('Installing ' + $apk); \
-             & '{adb}' install -r $apk"
+             & '{ps_adb}' install -r $apk"
         );
         self.spawn_bg_command(
             "Install Signed APK (ADB)",
@@ -2035,23 +2037,19 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
             return;
         }
         let budget = self.current_budget();
-        let parsed_dex: Vec<DexFile<'_>> = self
-            .loaded_dex_buffers
-            .iter()
-            .filter_map(|b| DexFile::parse(b).ok())
-            .collect();
-        let dex_refs: Vec<&DexFile<'_>> = parsed_dex.iter().collect();
-        self.billing_report =
-            analyze_billing_and_entitlements(self.manifest.as_ref(), &dex_refs, &budget);
-        self.show_right_panel = true;
-        self.right_minimized = false;
-        self.right_tab = RightTab::SecurityAudit;
-        self.status_msg = format!(
-            "Billing Audit: {} SDK(s), {} entitlement symbols, {} finding(s)",
-            self.billing_report.billing_sdks_detected.len(),
-            self.billing_report.entitlement_symbols.len(),
-            self.billing_report.security_findings.len()
-        );
+        let dex_buffers = Arc::clone(&self.loaded_dex_buffers);
+        let manifest = self.manifest.clone();
+        let billing_tx = self.billing_tx.clone();
+        self.status_progress = Some((0.35, "Running Billing & Entitlement Audit...".to_string()));
+        std::thread::spawn(move || {
+            let parsed_dex: Vec<DexFile<'_>> = dex_buffers
+                .iter()
+                .filter_map(|b| DexFile::parse(b).ok())
+                .collect();
+            let dex_refs: Vec<&DexFile<'_>> = parsed_dex.iter().collect();
+            let report = analyze_billing_and_entitlements(manifest.as_ref(), &dex_refs, &budget);
+            let _ = billing_tx.send(report);
+        });
     }
 
     fn export_security_report(&mut self) {
@@ -2783,6 +2781,22 @@ impl eframe::App for DedexApp {
                 self.open_tabs.push(tab);
                 self.active_center_tab = self.open_tabs.len().saturating_sub(1);
             }
+        }
+        while let Ok(report) = self.billing_rx.try_recv() {
+            self.billing_report = report;
+            self.status_progress = None;
+            self.show_right_panel = true;
+            self.right_minimized = false;
+            self.right_tab = RightTab::SecurityAudit;
+            self.status_msg = format!(
+                "Billing Audit: {} SDK(s), {} entitlement symbols, {} finding(s)",
+                self.billing_report.billing_sdks_detected.len(),
+                self.billing_report.entitlement_symbols.len(),
+                self.billing_report.security_findings.len()
+            );
+        }
+        if self.console.poll_output() || self.console.pending > 0 {
+            ctx.request_repaint();
         }
         while let Ok(msg) = self.prog_rx.try_recv() {
             match msg {
