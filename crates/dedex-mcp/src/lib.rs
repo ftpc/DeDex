@@ -52,17 +52,23 @@ pub fn tool_definitions() -> Value {
         },
         "required": ["path"]
     });
+    let ro_annotations = json!({
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+    });
     json!({
         "tools": [
-            { "name": "dedex_inspect_package", "description": "Inspect APK/AAB manifest, permissions, v1-v4 signatures, and hybrid frameworks", "inputSchema": path_schema },
+            { "name": "dedex_inspect_package", "description": "Inspect APK/AAB manifest, permissions, v1-v4 signatures, and hybrid frameworks", "inputSchema": path_schema, "annotations": ro_annotations },
             { "name": "dedex_search_classes", "description": "Search classes across all DEX slices in an APK/DEX", "inputSchema": {
                 "type": "object",
                 "properties": { "path": { "type": "string" }, "query": { "type": "string" } },
                 "required": ["path"]
-            }},
-            { "name": "dedex_decompile_class", "description": "Decompile a class with the 5-Tier Never-Fail Cascade", "inputSchema": class_schema },
-            { "name": "dedex_decompile_method", "description": "Decompile a single method with tier & evidence metadata", "inputSchema": class_schema },
-            { "name": "dedex_jni_xrefs", "description": "Map Java native methods to .so exports & RegisterNatives", "inputSchema": path_schema },
+            }, "annotations": ro_annotations },
+            { "name": "dedex_decompile_class", "description": "Decompile a class with the 5-Tier Never-Fail Cascade", "inputSchema": class_schema, "annotations": ro_annotations },
+            { "name": "dedex_decompile_method", "description": "Decompile a single method with tier & evidence metadata", "inputSchema": class_schema, "annotations": ro_annotations },
+            { "name": "dedex_jni_xrefs", "description": "Map Java native methods to .so exports & RegisterNatives", "inputSchema": path_schema, "annotations": ro_annotations },
             { "name": "dedex_decompile_native", "description": "Lift a native .so function to NIR -> HIR C pseudocode", "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -71,7 +77,7 @@ pub fn tool_definitions() -> Value {
                     "mode": { "type": "string", "enum": ["fast", "deep", "auto"] }
                 },
                 "required": ["path"]
-            }},
+            }, "annotations": ro_annotations },
             { "name": "dedex_emulate_decrypt", "description": "Safely micro-emulate a method in the zero-capability Dalvik sandbox", "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -81,9 +87,9 @@ pub fn tool_definitions() -> Value {
                     "seed": { "type": "integer" }
                 },
                 "required": ["path"]
-            }},
-            { "name": "dedex_verify_method", "description": "Run 3-stage self-healing & differential verification on a method", "inputSchema": class_schema },
-            { "name": "dedex_analyze_billing", "description": "Analyze APK/DEX subscription, billing, license verification & entitlement mechanisms with controlled sandbox testing", "inputSchema": path_schema }
+            }, "annotations": ro_annotations },
+            { "name": "dedex_verify_method", "description": "Run 3-stage self-healing & differential verification on a method", "inputSchema": class_schema, "annotations": ro_annotations },
+            { "name": "dedex_analyze_billing", "description": "Analyze APK/DEX subscription, billing, license verification & entitlement mechanisms with controlled sandbox testing", "inputSchema": path_schema, "annotations": ro_annotations }
         ]
     })
 }
@@ -399,5 +405,103 @@ mod tests {
         let list = handle_request(json!(2), "tools/list", &Value::Null);
         let tools = list["result"]["tools"].as_array().expect("tools array");
         assert_eq!(tools.len(), 9);
+        for tool in tools {
+            let ann = tool["annotations"].as_object().expect("annotations object");
+            assert_eq!(ann.get("readOnlyHint").and_then(Value::as_bool), Some(true));
+            assert_eq!(
+                ann.get("destructiveHint").and_then(Value::as_bool),
+                Some(false)
+            );
+            assert_eq!(
+                ann.get("idempotentHint").and_then(Value::as_bool),
+                Some(true)
+            );
+            assert_eq!(
+                ann.get("openWorldHint").and_then(Value::as_bool),
+                Some(false)
+            );
+        }
+    }
+
+    #[test]
+    fn test_all_mcp_tools_covered_by_name() {
+        let tmp_dex = std::env::temp_dir().join("dedex_mcp_test_min.dex");
+        let mut min_dex = vec![0u8; 112];
+        min_dex[0..8].copy_from_slice(b"dex\n039\0");
+        min_dex[32..36].copy_from_slice(&112u32.to_le_bytes());
+        min_dex[40..44].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        std::fs::write(&tmp_dex, &min_dex).expect("write minimal dex");
+        let dex_path = tmp_dex.to_string_lossy().to_string();
+
+        for tool_name in [
+            "dedex_inspect_package",
+            "dedex_search_classes",
+            "dedex_decompile_class",
+            "dedex_decompile_method",
+            "dedex_jni_xrefs",
+            "dedex_decompile_native",
+            "dedex_emulate_decrypt",
+            "dedex_verify_method",
+            "dedex_analyze_billing",
+        ] {
+            let params = json!({
+                "name": tool_name,
+                "arguments": { "path": dex_path }
+            });
+            let resp = handle_request(json!(10), "tools/call", &params);
+            assert!(
+                resp.get("result").is_some() || resp.get("error").is_some(),
+                "tool {tool_name} must return valid JSON-RPC response"
+            );
+            assert_ne!(
+                resp["error"]["message"].as_str(),
+                Some(format!("unknown tool: {tool_name}").as_str()),
+                "tool {tool_name} must be registered"
+            );
+        }
+
+        let _ = std::fs::remove_file(&tmp_dex);
+    }
+
+    #[test]
+    fn test_mcp_error_handling_for_unknown_tool_and_missing_path() {
+        let missing_arg = handle_request(
+            json!(11),
+            "tools/call",
+            &json!({ "name": "dedex_inspect_package", "arguments": {} }),
+        );
+        assert_eq!(
+            missing_arg["error"]["message"].as_str(),
+            Some("missing required argument: path")
+        );
+
+        let tmp_dex = std::env::temp_dir().join("dedex_mcp_err_test.dex");
+        let mut min_dex = vec![0u8; 112];
+        min_dex[0..8].copy_from_slice(b"dex\n039\0");
+        min_dex[32..36].copy_from_slice(&112u32.to_le_bytes());
+        min_dex[40..44].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        std::fs::write(&tmp_dex, &min_dex).expect("write minimal dex");
+        let dex_path = tmp_dex.to_string_lossy().to_string();
+
+        let unknown = handle_request(
+            json!(12),
+            "tools/call",
+            &json!({ "name": "nonexistent_tool", "arguments": { "path": dex_path } }),
+        );
+        assert_eq!(
+            unknown["error"]["message"].as_str(),
+            Some("unknown tool: nonexistent_tool")
+        );
+        let _ = std::fs::remove_file(&tmp_dex);
+
+        let missing = handle_request(
+            json!(13),
+            "tools/call",
+            &json!({
+                "name": "dedex_inspect_package",
+                "arguments": { "path": "nonexistent_package_12345.apk" }
+            }),
+        );
+        assert!(missing.get("error").is_some());
     }
 }

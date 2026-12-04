@@ -421,4 +421,42 @@ mod tests {
         assert!(matches_glob_filters("AndroidManifest.xml", "*.java;*.xml"));
         assert!(!matches_glob_filters("libapp.so", "*.java;*.xml"));
     }
+
+    #[test]
+    fn replace_one_and_all_regression() {
+        let mut src = "foo bar foo baz foo".to_string();
+        let replaced_one = replace_one_with_options(
+            &mut src,
+            "foo",
+            "qux",
+            SearchMode::Normal,
+            true,
+            true,
+            false,
+            1,
+        );
+        assert!(matches!(replaced_one, Ok(true)));
+        assert_eq!(src, "foo bar qux baz foo");
+
+        let replaced_all = replace_all_with_options(
+            &mut src,
+            "foo",
+            "zap",
+            SearchMode::Normal,
+            true,
+            true,
+            false,
+        );
+        assert!(matches!(replaced_all, Ok(2)));
+        assert_eq!(src, "zap bar qux baz zap");
+    }
+
+    #[test]
+    fn extended_unescape_and_line_preview_regression() {
+        assert_eq!(unescape_extended(r"a\nb\tc\r\0\\"), "a\nb\tc\r\0\\");
+        let text = "first line\nsecond line\nthird line";
+        let (ln, preview) = byte_offset_to_line_and_preview(text, 12);
+        assert_eq!(ln, 2);
+        assert_eq!(preview, "second line");
+    }
 }
