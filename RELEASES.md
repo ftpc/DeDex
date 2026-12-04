@@ -4,6 +4,18 @@
   <img src="images/DeDex%20Neon%20Android%20Decompiler%20Banner.png" alt="DeDex Neon Android Decompiler Banner" width="740" />
 </p>
 
+## v0.1.2 (Notepad++ Search Dialog, Step Debugger, Eclipse Outline, Gradle + Maven & One-Click Rebuild)
+
+- **Floating Search, Replace & Mark Dialog (`dedex-ui`):**
+  - Added a Notepad++-style floating dialog (`Ctrl+F` / `Ctrl+H`) with 5 tabs (**Find**, **Replace**, **Find in Files**, **Find in Projects**, **Mark**), **Normal / Extended (`\n`, `\r`, `\t`, `\0`, `\x...`) / Regular Expression** (`. matches newline`) modes, **Transparency** (`On losing focus` / `Always`), collapsible `^` / `v` compact mode, and clickable results.
+  - Added **Go to Line (`Ctrl+G`)**, editor tab right-click menu (**Close**, **Close Others**, **Close All**), and VS Code-style status bar (`Ln | chars | UTF-8 | language`).
+- **Eclipse-Style Right Outline & Unified Bottom Panel (`dedex-ui`):**
+  - Moved **Method View | Full Class (.java)** and the method list into an Eclipse-style **Outline** panel on the right, and moved **Smali / CFG**, **JNI Xrefs**, **Manifest**, **Security**, **Reverify**, and **🐞 Debug** into the bottom panel alongside the terminal tabs (`DeDex CLI`, `CMD`, `PowerShell`, `ADB` with VS Code-style working-directory prompts).
+- **Dalvik Step Debugger & Live ADB/JDWP (`dedex-verify`, `dedex-ui`):**
+  - Added `DebugStep` and `DalvikMicroEmulator::execute_with_dex_trace` in `dedex-verify` plus the **🐞 Debug** tab with **Start (`F6`)**, **Step (`F10`)**, **Step Back**, **Continue**, **Stop**, hex/click breakpoints, live `v0..vN` register inspector, and **ADB JDWP** (`adb jdwp`, `adb forward`, `am start -D`).
+- **Library Import Verification, Gradle + Maven & One-Click Rebuild (`dedex-ui`):**
+  - Added `verify_decompiled_classpath` (`classpath_report.json`), automatic `dependencies` in `app/build.gradle`, **Maven `pom.xml`** generation + `mvn package` build support, saving edited `.java` classes directly into the project tree, and **🔨 Import & Rebuild** (`35/35` unit tests passing, `0` clippy warnings).
+
 ## v0.1.1 (Human-Readable Decompilation, Before/After Verification & IDE Polish)
 
 - **Human-Readable Decompiler & Decoder Fixes (`dedex-dalvik-ir`, `dedex-native`):**

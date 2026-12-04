@@ -1,7 +1,7 @@
 # System Architecture: DeDex
 
 <p align="center">
-  <img src="../images/DeDex%20Evidence-Backed%20Android%20Decompiler.png" alt="DeDex Evidence-Backed Android Decompiler" width="740" />
+  <img src="../images/DeDex_Evidence_Backed_Android_Decompiler.png" alt="DeDex Evidence-Backed Android Decompiler" width="740" />
 </p>
 
 ## 1. Workspace Layout (Cargo Workspace)
