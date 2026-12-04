@@ -171,29 +171,40 @@ pub fn structure_ssa_regions(ssa: &SsaMethod, tries: &[TryItem]) -> StructuredRe
             let target_is_merge = pred_count.get(&target_b).copied().unwrap_or(0) > 1;
             let fall_is_merge = pred_count.get(&fallthrough_b).copied().unwrap_or(0) > 1;
 
-            let then_stmts = if !target_is_merge {
-                collect_linear_chain(ssa, target_b, &pred_count, &mut visited)
+            let then_region = if !target_is_merge {
+                collect_structured_region(ssa, target_b, &pred_count, &mut visited, 0)
             } else {
-                Vec::new()
+                StructuredRegion::Block(Vec::new())
             };
 
-            let else_branch = if !fall_is_merge && fallthrough_b != target_b {
-                let stmts = collect_linear_chain(ssa, fallthrough_b, &pred_count, &mut visited);
-                if stmts.is_empty() {
+            let else_region = if !fall_is_merge && fallthrough_b != target_b {
+                let reg =
+                    collect_structured_region(ssa, fallthrough_b, &pred_count, &mut visited, 0);
+                if region_is_empty(&reg) {
                     None
                 } else {
-                    Some(Box::new(StructuredRegion::Block(stmts)))
+                    Some(Box::new(reg))
                 }
             } else {
                 None
             };
 
+            let (final_cond, final_then, final_else) = if region_is_empty(&then_region) {
+                if let Some(eb) = else_region {
+                    (invert_cond_expr(&cond_expr), eb, None)
+                } else {
+                    (cond_expr, Box::new(then_region), None)
+                }
+            } else {
+                (cond_expr, Box::new(then_region), else_region)
+            };
+
             StructuredRegion::Seq(vec![
                 StructuredRegion::Block(non_branch_stmts(block)),
                 StructuredRegion::IfElse {
-                    cond_expr,
-                    then_branch: Box::new(StructuredRegion::Block(then_stmts)),
-                    else_branch,
+                    cond_expr: final_cond,
+                    then_branch: final_then,
+                    else_branch: final_else,
                 },
             ])
         } else {
@@ -284,6 +295,126 @@ fn collect_catch_handler(
         }
     }
     (Vec::new(), false)
+}
+
+fn region_is_empty(region: &StructuredRegion) -> bool {
+    match region {
+        StructuredRegion::Block(s) => s.is_empty(),
+        StructuredRegion::Seq(items) => items.iter().all(region_is_empty),
+        _ => false,
+    }
+}
+
+fn invert_cond_expr(cond: &str) -> String {
+    if let Some((l, r)) = cond.split_once(" == ") {
+        format!("{l} != {r}")
+    } else if let Some((l, r)) = cond.split_once(" != ") {
+        format!("{l} == {r}")
+    } else if let Some((l, r)) = cond.split_once(" < ") {
+        format!("{l} >= {r}")
+    } else if let Some((l, r)) = cond.split_once(" >= ") {
+        format!("{l} < {r}")
+    } else if let Some((l, r)) = cond.split_once(" > ") {
+        format!("{l} <= {r}")
+    } else if let Some((l, r)) = cond.split_once(" <= ") {
+        format!("{l} > {r}")
+    } else {
+        format!("!({cond})")
+    }
+}
+
+fn collect_structured_region(
+    ssa: &SsaMethod,
+    start_id: usize,
+    pred_count: &HashMap<usize, usize>,
+    visited: &mut HashSet<usize>,
+    depth: usize,
+) -> StructuredRegion {
+    if depth >= 8 {
+        return StructuredRegion::Block(collect_linear_chain(ssa, start_id, pred_count, visited));
+    }
+    let mut seq = Vec::new();
+    let mut cur = Some(start_id);
+    for _ in 0..16 {
+        let Some(bid) = cur else { break };
+        if !visited.insert(bid) {
+            break;
+        }
+        let Some(blk) = ssa.blocks.get(bid) else {
+            break;
+        };
+        let stmts = non_branch_stmts(blk);
+        if !stmts.is_empty() {
+            seq.push(StructuredRegion::Block(stmts));
+        }
+        let last_cond = blk.stmts.iter().rev().find_map(|s| match &s.kind {
+            SsaStmtKind::CondBranch {
+                cond,
+                lhs,
+                rhs,
+                target_block,
+                fallthrough_block,
+            } => {
+                let r = rhs.map(|id| format!("v{id}")).unwrap_or_else(|| "0".into());
+                Some((
+                    format!("v{lhs} {} {r}", cond.as_java()),
+                    *target_block,
+                    *fallthrough_block,
+                ))
+            }
+            _ => None,
+        });
+        if let Some((cond_expr, target_b, fallthrough_b)) = last_cond {
+            let target_is_merge = pred_count.get(&target_b).copied().unwrap_or(0) > 1;
+            let fall_is_merge = pred_count.get(&fallthrough_b).copied().unwrap_or(0) > 1;
+            let then_reg = if !target_is_merge {
+                collect_structured_region(ssa, target_b, pred_count, visited, depth + 1)
+            } else {
+                StructuredRegion::Block(Vec::new())
+            };
+            let else_reg = if !fall_is_merge && fallthrough_b != target_b {
+                let r =
+                    collect_structured_region(ssa, fallthrough_b, pred_count, visited, depth + 1);
+                if region_is_empty(&r) {
+                    None
+                } else {
+                    Some(Box::new(r))
+                }
+            } else {
+                None
+            };
+            let (final_cond, final_then, final_else) = if region_is_empty(&then_reg) {
+                if let Some(eb) = else_reg {
+                    (invert_cond_expr(&cond_expr), eb, None)
+                } else {
+                    (cond_expr, Box::new(then_reg), None)
+                }
+            } else {
+                (cond_expr, Box::new(then_reg), else_reg)
+            };
+            seq.push(StructuredRegion::IfElse {
+                cond_expr: final_cond,
+                then_branch: final_then,
+                else_branch: final_else,
+            });
+            break;
+        }
+        if blk.succs.len() == 1 {
+            let next = blk.succs[0];
+            if pred_count.get(&next).copied().unwrap_or(0) <= 1 {
+                cur = Some(next);
+                continue;
+            }
+        }
+        break;
+    }
+    if seq.len() == 1 {
+        seq.into_iter()
+            .next()
+            .unwrap_or_else(|| StructuredRegion::Block(Vec::new()))
+    } else {
+        StructuredRegion::Seq(seq)
+    }
 }
 
 fn collect_linear_chain(

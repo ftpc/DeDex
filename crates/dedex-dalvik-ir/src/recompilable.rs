@@ -1,9 +1,36 @@
 //! Recompilable Java compilation-unit emitter for round-trip verification.
 
+use std::collections::{BTreeSet, HashMap};
+
 use dedex_core::TypeDescriptor;
 use dedex_dex::{ClassOutline, DexFile};
 
 use crate::cascade::DecompiledClass;
+
+fn collect_import(
+    desc: &str,
+    current_pkg: &str,
+    imports: &mut BTreeSet<String>,
+    seen_simple: &mut HashMap<String, String>,
+) {
+    if let Some(td) = TypeDescriptor::parse(desc) {
+        let java_ty = td.to_java_name();
+        let base = java_ty.trim_end_matches("[]");
+        if let Some((pkg, simple)) = base.rsplit_once('.') {
+            if pkg != "java.lang" && pkg != current_pkg && !simple.is_empty() {
+                let clean = base.replace('$', ".");
+                if let Some(prev) = seen_simple.get(simple) {
+                    if prev != &clean {
+                        return;
+                    }
+                } else {
+                    seen_simple.insert(simple.to_string(), clean.clone());
+                }
+                imports.insert(clean);
+            }
+        }
+    }
+}
 
 /// Emits a complete, syntactically valid `.java` compilation unit for a `DecompiledClass`.
 pub fn emit_recompilable_java_unit(
@@ -13,8 +40,50 @@ pub fn emit_recompilable_java_unit(
 ) -> String {
     let mut out = String::new();
     let full_name = cls.java_name.replace('$', "_");
-    if let Some((pkg, _)) = full_name.rsplit_once('.') {
-        out.push_str(&format!("package {pkg};\n\n"));
+    let current_pkg = full_name.rsplit_once('.').map(|(pkg, _)| pkg).unwrap_or("");
+    if !current_pkg.is_empty() {
+        out.push_str(&format!("package {current_pkg};\n\n"));
+    }
+
+    let mut imports = BTreeSet::new();
+    let mut seen_simple = HashMap::new();
+    if let Some(ref sup) = outline.superclass {
+        collect_import(sup, current_pkg, &mut imports, &mut seen_simple);
+    }
+    for iface in &outline.interfaces {
+        collect_import(iface, current_pkg, &mut imports, &mut seen_simple);
+    }
+    for f in outline
+        .static_fields
+        .iter()
+        .chain(outline.instance_fields.iter())
+    {
+        if let Ok(fref) = dex.field_ref(f.field_idx) {
+            collect_import(&fref.type_desc, current_pkg, &mut imports, &mut seen_simple);
+        }
+    }
+    for m in outline
+        .direct_methods
+        .iter()
+        .chain(outline.virtual_methods.iter())
+    {
+        if let Ok(mref) = dex.method_ref(m.method_idx) {
+            collect_import(
+                &mref.return_type,
+                current_pkg,
+                &mut imports,
+                &mut seen_simple,
+            );
+            for p in &mref.params {
+                collect_import(p, current_pkg, &mut imports, &mut seen_simple);
+            }
+        }
+    }
+    if !imports.is_empty() {
+        for imp in &imports {
+            out.push_str(&format!("import {imp};\n"));
+        }
+        out.push('\n');
     }
 
     let simple_name = full_name.rsplit('.').next().unwrap_or(&full_name);

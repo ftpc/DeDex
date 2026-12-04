@@ -35,15 +35,34 @@ pub fn emit_java_from_ssa_with_tries(
     let mut declared = HashSet::new();
 
     if matches!(tier, Tier::Tier1Structured) {
+        let ctx = VarContext::build(ssa, types);
         let region = structure_ssa_regions(ssa, tries);
-        emit_region(&mut out, &region, types, use_types, tier, 1, &mut declared);
+        emit_region(
+            &mut out,
+            &region,
+            types,
+            use_types,
+            tier,
+            1,
+            &mut declared,
+            Some(&ctx),
+        );
     } else {
         for (b_idx, block) in ssa.blocks.iter().enumerate() {
             if matches!(tier, Tier::Tier2LinearizedGoto) && b_idx > 0 {
                 out.push_str(&format!("  L_{:04x}:\n", block.start_offset));
             }
             for stmt in &block.stmts {
-                emit_stmt(&mut out, stmt, types, use_types, tier, 1, &mut declared);
+                emit_stmt(
+                    &mut out,
+                    stmt,
+                    types,
+                    use_types,
+                    tier,
+                    1,
+                    &mut declared,
+                    None,
+                );
             }
         }
     }
@@ -52,6 +71,287 @@ pub fn emit_java_from_ssa_with_tries(
     out
 }
 
+struct VarContext {
+    names: HashMap<SsaId, String>,
+    skip_assign: HashSet<SsaId>,
+    inline_rhs: HashMap<SsaId, SsaRhs>,
+    ctor_merged: HashMap<SsaId, SsaId>,
+}
+
+impl VarContext {
+    fn build(ssa: &SsaMethod, types: &HashMap<SsaId, String>) -> Self {
+        let mut names = HashMap::new();
+        let mut skip_assign = HashSet::new();
+        let mut alias: HashMap<SsaId, SsaId> = HashMap::new();
+        let mut defs: HashMap<SsaId, &SsaRhs> = HashMap::new();
+        let mut use_counts: HashMap<SsaId, usize> = HashMap::new();
+        let mut new_insts: HashMap<SsaId, String> = HashMap::new();
+        let mut ctor_merged = HashMap::new();
+
+        for block in &ssa.blocks {
+            for stmt in &block.stmts {
+                match &stmt.kind {
+                    SsaStmtKind::Assign { dst, rhs } => {
+                        defs.insert(*dst, rhs);
+                        match rhs {
+                            SsaRhs::Param { name, .. } => {
+                                names.insert(*dst, name.clone());
+                                skip_assign.insert(*dst);
+                            }
+                            SsaRhs::Var(src) => {
+                                alias.insert(*dst, *src);
+                                skip_assign.insert(*dst);
+                            }
+                            SsaRhs::NewInstance(ty) => {
+                                new_insts.insert(*dst, ty.clone());
+                            }
+                            _ => {}
+                        }
+                        for u in rhs_uses(rhs) {
+                            *use_counts.entry(u).or_insert(0) += 1;
+                        }
+                    }
+                    SsaStmtKind::InvokeVoid {
+                        kind,
+                        owner,
+                        name,
+                        args,
+                    } => {
+                        if *kind == InvokeKind::Direct && name == "<init>" {
+                            if let Some(&recv) = args.first() {
+                                if new_insts.get(&recv).is_some_and(|t| t == owner) {
+                                    skip_assign.insert(recv);
+                                    ctor_merged.insert(recv, recv);
+                                }
+                            }
+                        }
+                        for &a in args {
+                            *use_counts.entry(a).or_insert(0) += 1;
+                        }
+                    }
+                    SsaStmtKind::InvokeCustomVoid { args, .. } => {
+                        for &a in args {
+                            *use_counts.entry(a).or_insert(0) += 1;
+                        }
+                    }
+                    SsaStmtKind::FieldPut { obj, val, .. } => {
+                        if let Some(o) = obj {
+                            *use_counts.entry(*o).or_insert(0) += 1;
+                        }
+                        *use_counts.entry(*val).or_insert(0) += 1;
+                    }
+                    SsaStmtKind::ArrayPut { arr, idx, val } => {
+                        *use_counts.entry(*arr).or_insert(0) += 1;
+                        *use_counts.entry(*idx).or_insert(0) += 1;
+                        *use_counts.entry(*val).or_insert(0) += 1;
+                    }
+                    SsaStmtKind::CondBranch { lhs, rhs, .. } => {
+                        *use_counts.entry(*lhs).or_insert(0) += 1;
+                        if let Some(r) = rhs {
+                            *use_counts.entry(*r).or_insert(0) += 1;
+                        }
+                    }
+                    SsaStmtKind::Switch { expr, .. } => {
+                        *use_counts.entry(*expr).or_insert(0) += 1;
+                    }
+                    SsaStmtKind::Return(Some(v)) | SsaStmtKind::Throw(v) => {
+                        *use_counts.entry(*v).or_insert(0) += 1;
+                    }
+                    SsaStmtKind::Monitor { reg, .. } => {
+                        *use_counts.entry(*reg).or_insert(0) += 1;
+                    }
+                    SsaStmtKind::Goto { .. }
+                    | SsaStmtKind::Return(None)
+                    | SsaStmtKind::RawComment(_) => {}
+                }
+            }
+        }
+
+        // Resolve copy chains
+        let resolve_alias = |mut id: SsaId| -> SsaId {
+            for _ in 0..8 {
+                if let Some(&next) = alias.get(&id) {
+                    id = next;
+                } else {
+                    break;
+                }
+            }
+            id
+        };
+        let all_ids: Vec<SsaId> = defs.keys().copied().collect();
+        for id in all_ids {
+            let root = resolve_alias(id);
+            if root != id {
+                if let Some(n) = names.get(&root).cloned() {
+                    names.insert(id, n);
+                }
+            }
+        }
+
+        // Single-use pure expression inlining within same block (adjacent or simple constants)
+        let mut inline_rhs = HashMap::new();
+        for block in &ssa.blocks {
+            for (idx, stmt) in block.stmts.iter().enumerate() {
+                if let SsaStmtKind::Assign { dst, rhs } = &stmt.kind {
+                    if skip_assign.contains(dst) {
+                        continue;
+                    }
+                    let is_pure_inline = matches!(
+                        rhs,
+                        SsaRhs::IntConst(_, _) | SsaRhs::StrConst(_) | SsaRhs::ClassConst(_)
+                    ) || (use_counts.get(dst).copied().unwrap_or(0) == 1
+                        && idx + 1 < block.stmts.len()
+                        && matches!(
+                            rhs,
+                            SsaRhs::Binary { .. }
+                                | SsaRhs::BinaryLit { .. }
+                                | SsaRhs::Unary { .. }
+                                | SsaRhs::ArrayLength(_)
+                        ));
+                    if is_pure_inline && use_counts.get(dst).copied().unwrap_or(0) <= 2 {
+                        inline_rhs.insert(*dst, rhs.clone());
+                        skip_assign.insert(*dst);
+                    }
+                }
+            }
+        }
+
+        // Assign readable names to remaining variables
+        let mut used_names: HashSet<String> = names.values().cloned().collect();
+        for block in &ssa.blocks {
+            for stmt in &block.stmts {
+                if let SsaStmtKind::Assign { dst, .. } = &stmt.kind {
+                    let root = resolve_alias(*dst);
+                    if names.contains_key(&root) || skip_assign.contains(&root) {
+                        if let Some(n) = names.get(&root).cloned() {
+                            names.insert(*dst, n);
+                        }
+                        continue;
+                    }
+                    let base = types
+                        .get(&root)
+                        .map(|d| suggest_var_name(d))
+                        .unwrap_or("val");
+                    let candidate = unique_var_name(base, &mut used_names);
+                    names.insert(root, candidate.clone());
+                    names.insert(*dst, candidate);
+                }
+            }
+        }
+
+        Self {
+            names,
+            skip_assign,
+            inline_rhs,
+            ctor_merged,
+        }
+    }
+
+    fn var_str(&self, id: SsaId, depth: usize) -> String {
+        if depth < 3 {
+            if let Some(rhs) = self.inline_rhs.get(&id) {
+                return format_rhs_ctx(rhs, Some(self), depth + 1);
+            }
+        }
+        self.names
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| format!("v{id}"))
+    }
+
+    fn rewrite_expr(&self, expr: &str) -> String {
+        let mut out = String::with_capacity(expr.len());
+        let bytes = expr.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'v'
+                && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+            {
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len() && bytes[end].is_ascii_digit() {
+                    end += 1;
+                }
+                if end > start
+                    && (end == bytes.len()
+                        || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_'))
+                {
+                    if let Ok(id) = expr[start..end].parse::<SsaId>() {
+                        out.push_str(&self.var_str(id, 0));
+                        i = end;
+                        continue;
+                    }
+                }
+            }
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+        out
+    }
+}
+
+fn rhs_uses(rhs: &SsaRhs) -> Vec<SsaId> {
+    match rhs {
+        SsaRhs::Var(v) | SsaRhs::ArrayLength(v) | SsaRhs::Unary { src: v, .. } => vec![*v],
+        SsaRhs::NewArray { len, .. } => vec![*len],
+        SsaRhs::CheckCast { val, .. } | SsaRhs::InstanceOf { val, .. } => vec![*val],
+        SsaRhs::ArrayGet { arr, idx } => vec![*arr, *idx],
+        SsaRhs::FieldGet { obj: Some(o), .. } => vec![*o],
+        SsaRhs::Invoke { args, .. }
+        | SsaRhs::InvokeCustom { args, .. }
+        | SsaRhs::FilledNewArray { args, .. } => args.clone(),
+        SsaRhs::Binary { lhs, rhs, .. } => vec![*lhs, *rhs],
+        SsaRhs::BinaryLit { lhs, .. } => vec![*lhs],
+        SsaRhs::Phi(inc) => inc.iter().map(|(_, id)| *id).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn suggest_var_name(desc: &str) -> &'static str {
+    if desc.starts_with('[') {
+        return match desc {
+            "[B" => "bytes",
+            "[C" => "chars",
+            "[I" => "ints",
+            "[Ljava/lang/String;" => "strs",
+            _ => "arr",
+        };
+    }
+    match desc {
+        "I" => "num",
+        "J" => "longVal",
+        "F" => "fVal",
+        "D" => "dVal",
+        "Z" => "flag",
+        "B" => "b",
+        "C" => "ch",
+        "S" => "sVal",
+        "Ljava/lang/String;" => "str",
+        "Ljava/lang/StringBuilder;" => "sb",
+        "Landroid/content/Context;" => "context",
+        "Landroid/content/Intent;" => "intent",
+        "Landroid/os/Bundle;" => "bundle",
+        "Landroid/view/View;" => "view",
+        "Ljava/util/List;" | "Ljava/util/ArrayList;" => "list",
+        "Ljava/util/Map;" | "Ljava/util/HashMap;" => "map",
+        _ => "obj",
+    }
+}
+
+fn unique_var_name(base: &str, used: &mut HashSet<String>) -> String {
+    if used.insert(base.to_string()) {
+        return base.to_string();
+    }
+    for n in 2..1000 {
+        let cand = format!("{base}{n}");
+        if used.insert(cand.clone()) {
+            return cand;
+        }
+    }
+    format!("{base}_x")
+}
+
+#[allow(clippy::too_many_arguments)]
 fn emit_region(
     out: &mut String,
     region: &StructuredRegion,
@@ -60,17 +360,18 @@ fn emit_region(
     tier: Tier,
     indent: usize,
     declared: &mut HashSet<SsaId>,
+    ctx: Option<&VarContext>,
 ) {
     let pad = "    ".repeat(indent);
     match region {
         StructuredRegion::Seq(items) => {
             for item in items {
-                emit_region(out, item, types, use_types, tier, indent, declared);
+                emit_region(out, item, types, use_types, tier, indent, declared, ctx);
             }
         }
         StructuredRegion::Block(stmts) => {
             for stmt in stmts {
-                emit_stmt(out, stmt, types, use_types, tier, indent, declared);
+                emit_stmt(out, stmt, types, use_types, tier, indent, declared, ctx);
             }
         }
         StructuredRegion::IfElse {
@@ -78,7 +379,10 @@ fn emit_region(
             then_branch,
             else_branch,
         } => {
-            out.push_str(&format!("{pad}if ({cond_expr}) {{\n"));
+            let cond = ctx
+                .map(|c| c.rewrite_expr(cond_expr))
+                .unwrap_or_else(|| cond_expr.clone());
+            out.push_str(&format!("{pad}if ({cond}) {{\n"));
             emit_region(
                 out,
                 then_branch,
@@ -87,37 +391,49 @@ fn emit_region(
                 tier,
                 indent + 1,
                 declared,
+                ctx,
             );
             if let Some(eb) = else_branch {
                 out.push_str(&format!("{pad}}} else {{\n"));
-                emit_region(out, eb, types, use_types, tier, indent + 1, declared);
+                emit_region(out, eb, types, use_types, tier, indent + 1, declared, ctx);
             }
             out.push_str(&format!("{pad}}}\n"));
         }
         StructuredRegion::While { cond_expr, body } => {
-            out.push_str(&format!("{pad}while ({cond_expr}) {{\n"));
-            emit_region(out, body, types, use_types, tier, indent + 1, declared);
+            let cond = ctx
+                .map(|c| c.rewrite_expr(cond_expr))
+                .unwrap_or_else(|| cond_expr.clone());
+            out.push_str(&format!("{pad}while ({cond}) {{\n"));
+            emit_region(out, body, types, use_types, tier, indent + 1, declared, ctx);
             out.push_str(&format!("{pad}}}\n"));
         }
         StructuredRegion::DoWhile { body, cond_expr } => {
+            let cond = ctx
+                .map(|c| c.rewrite_expr(cond_expr))
+                .unwrap_or_else(|| cond_expr.clone());
             out.push_str(&format!("{pad}do {{\n"));
-            emit_region(out, body, types, use_types, tier, indent + 1, declared);
-            out.push_str(&format!("{pad}}} while ({cond_expr});\n"));
+            emit_region(out, body, types, use_types, tier, indent + 1, declared, ctx);
+            out.push_str(&format!("{pad}}} while ({cond});\n"));
         }
         StructuredRegion::Switch {
             expr,
             cases,
             default,
         } => {
-            out.push_str(&format!("{pad}switch ({expr}) {{\n"));
+            let sw_expr = ctx
+                .map(|c| c.rewrite_expr(expr))
+                .unwrap_or_else(|| expr.clone());
+            out.push_str(&format!("{pad}switch ({sw_expr}) {{\n"));
             for (val, body) in cases {
                 out.push_str(&format!("{pad}    case {val}:\n"));
-                emit_region(out, body, types, use_types, tier, indent + 2, declared);
-                out.push_str(&format!("{pad}        break;\n"));
+                emit_region(out, body, types, use_types, tier, indent + 2, declared, ctx);
+                if !ends_with_terminator(body) {
+                    out.push_str(&format!("{pad}        break;\n"));
+                }
             }
             if let Some(def) = default {
                 out.push_str(&format!("{pad}    default:\n"));
-                emit_region(out, def, types, use_types, tier, indent + 2, declared);
+                emit_region(out, def, types, use_types, tier, indent + 2, declared, ctx);
             }
             out.push_str(&format!("{pad}}}\n"));
         }
@@ -126,16 +442,46 @@ fn emit_region(
             catch_blocks,
         } => {
             out.push_str(&format!("{pad}try {{\n"));
-            emit_region(out, try_body, types, use_types, tier, indent + 1, declared);
+            emit_region(
+                out,
+                try_body,
+                types,
+                use_types,
+                tier,
+                indent + 1,
+                declared,
+                ctx,
+            );
             for (ex_ty, c_body) in catch_blocks {
                 out.push_str(&format!("{pad}}} catch ({ex_ty} e) {{\n"));
-                emit_region(out, c_body, types, use_types, tier, indent + 1, declared);
+                emit_region(
+                    out,
+                    c_body,
+                    types,
+                    use_types,
+                    tier,
+                    indent + 1,
+                    declared,
+                    ctx,
+                );
             }
             out.push_str(&format!("{pad}}}\n"));
         }
     }
 }
 
+fn ends_with_terminator(region: &StructuredRegion) -> bool {
+    match region {
+        StructuredRegion::Block(stmts) => matches!(
+            stmts.last().map(|s| &s.kind),
+            Some(SsaStmtKind::Return(_) | SsaStmtKind::Throw(_))
+        ),
+        StructuredRegion::Seq(items) => items.last().is_some_and(ends_with_terminator),
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn emit_stmt(
     out: &mut String,
     stmt: &SsaStmt,
@@ -144,10 +490,19 @@ fn emit_stmt(
     tier: Tier,
     indent: usize,
     declared: &mut HashSet<SsaId>,
+    ctx: Option<&VarContext>,
 ) {
     let pad = "    ".repeat(indent);
+    let vname = |id: SsaId| -> String {
+        ctx.map(|c| c.var_str(id, 0))
+            .unwrap_or_else(|| format!("v{id}"))
+    };
     match &stmt.kind {
         SsaStmtKind::Assign { dst, rhs } => {
+            if ctx.is_some_and(|c| c.skip_assign.contains(dst)) {
+                return;
+            }
+            let var_name = vname(*dst);
             let ty_prefix = if use_types && declared.insert(*dst) {
                 types
                     .get(dst)
@@ -157,7 +512,10 @@ fn emit_stmt(
             } else {
                 String::new()
             };
-            out.push_str(&format!("{pad}{ty_prefix}v{dst} = {};\n", format_rhs(rhs)));
+            out.push_str(&format!(
+                "{pad}{ty_prefix}{var_name} = {};\n",
+                format_rhs_ctx(rhs, ctx, 0)
+            ));
         }
         SsaStmtKind::InvokeVoid {
             kind,
@@ -165,11 +523,26 @@ fn emit_stmt(
             name,
             args,
         } => {
+            if matches!(tier, Tier::Tier1Structured)
+                && owner == "Lkotlin/jvm/internal/Intrinsics;"
+                && name.starts_with("check")
+            {
+                return;
+            }
             let short_cls = short_desc(owner);
-            let call = format_invoke_expr(*kind, &short_cls, name, args);
+            let call = format_invoke_expr(*kind, &short_cls, name, args, ctx);
             if *kind == InvokeKind::Direct && name == "<init>" {
                 if let Some(&recv) = args.first() {
-                    out.push_str(&format!("{pad}v{recv} = {call};\n"));
+                    let recv_name = vname(recv);
+                    let ty_prefix = if use_types
+                        && ctx.is_some_and(|c| c.ctor_merged.contains_key(&recv))
+                        && declared.insert(recv)
+                    {
+                        format!("{short_cls} ")
+                    } else {
+                        String::new()
+                    };
+                    out.push_str(&format!("{pad}{ty_prefix}{recv_name} = {call};\n"));
                     return;
                 }
             }
@@ -181,7 +554,7 @@ fn emit_stmt(
         } => {
             out.push_str(&format!(
                 "{pad}/* invokedynamic #{call_site_idx} */ ({});\n",
-                format_args(args)
+                format_args(args, ctx)
             ));
         }
         SsaStmtKind::FieldPut {
@@ -192,7 +565,7 @@ fn emit_stmt(
             ..
         } => {
             let recv = match obj {
-                Some(o) => format!("v{o}"),
+                Some(o) => vname(*o),
                 None => owner
                     .trim_start_matches('L')
                     .trim_end_matches(';')
@@ -201,10 +574,15 @@ fn emit_stmt(
                     .unwrap_or("Class")
                     .to_string(),
             };
-            out.push_str(&format!("{pad}{recv}.{name} = v{val};\n"));
+            out.push_str(&format!("{pad}{recv}.{name} = {};\n", vname(*val)));
         }
         SsaStmtKind::ArrayPut { arr, idx, val } => {
-            out.push_str(&format!("{pad}v{arr}[v{idx}] = v{val};\n"));
+            out.push_str(&format!(
+                "{pad}{}[{}] = {};\n",
+                vname(*arr),
+                vname(*idx),
+                vname(*val)
+            ));
         }
         SsaStmtKind::CondBranch {
             cond,
@@ -214,17 +592,19 @@ fn emit_stmt(
             ..
         } => {
             let rhs_str = match rhs {
-                Some(r) => format!("v{r}"),
+                Some(r) => vname(*r),
                 None => "0".to_string(),
             };
             if matches!(tier, Tier::Tier2LinearizedGoto) {
                 out.push_str(&format!(
-                    "{pad}if (v{lhs} {} {rhs_str}) goto B{target_block};\n",
+                    "{pad}if ({} {} {rhs_str}) goto B{target_block};\n",
+                    vname(*lhs),
                     cond.as_java()
                 ));
             } else {
                 out.push_str(&format!(
-                    "{pad}if (v{lhs} {} {rhs_str}) {{ /* -> B{target_block} */ }}\n",
+                    "{pad}if ({} {} {rhs_str}) {{ /* -> B{target_block} */ }}\n",
+                    vname(*lhs),
                     cond.as_java()
                 ));
             }
@@ -235,40 +615,49 @@ fn emit_stmt(
             }
         }
         SsaStmtKind::Switch { expr, .. } => {
-            out.push_str(&format!("{pad}// switch (v{expr})\n"));
+            out.push_str(&format!("{pad}// switch ({})\n", vname(*expr)));
         }
-        SsaStmtKind::Return(Some(v)) => out.push_str(&format!("{pad}return v{v};\n")),
+        SsaStmtKind::Return(Some(v)) => out.push_str(&format!("{pad}return {};\n", vname(*v))),
         SsaStmtKind::Return(None) => out.push_str(&format!("{pad}return;\n")),
-        SsaStmtKind::Throw(v) => out.push_str(&format!("{pad}throw v{v};\n")),
+        SsaStmtKind::Throw(v) => out.push_str(&format!("{pad}throw {};\n", vname(*v))),
         SsaStmtKind::Monitor { reg, enter } => {
             let kw = if *enter {
                 "monitorenter"
             } else {
                 "monitorexit"
             };
-            out.push_str(&format!("{pad}// {kw}(v{reg})\n"));
+            out.push_str(&format!("{pad}// {kw}({})\n", vname(*reg)));
         }
         SsaStmtKind::RawComment(c) => out.push_str(&format!("{pad}// {c}\n")),
     }
 }
 
-fn format_rhs(rhs: &SsaRhs) -> String {
+fn format_rhs_ctx(rhs: &SsaRhs, ctx: Option<&VarContext>, depth: usize) -> String {
+    let vname = |id: SsaId| -> String {
+        ctx.map(|c| c.var_str(id, depth))
+            .unwrap_or_else(|| format!("v{id}"))
+    };
     match rhs {
-        SsaRhs::Var(v) => format!("v{v}"),
+        SsaRhs::Var(v) => vname(*v),
         SsaRhs::IntConst(val, true) => format!("{val}L"),
         SsaRhs::IntConst(val, false) => val.to_string(),
         SsaRhs::StrConst(s) => format!("\"{}\"", s.escape_default()),
         SsaRhs::ClassConst(t) => format!("{}.class", short_desc(t)),
         SsaRhs::NewInstance(t) => format!("new {}()", short_desc(t)),
-        SsaRhs::NewArray { elem_ty, len } => format!("new {}[v{len}]", short_desc(elem_ty)),
-        SsaRhs::CheckCast { val, ty } => format!("({}) v{val}", short_desc(ty)),
-        SsaRhs::InstanceOf { val, ty } => format!("(v{val} instanceof {})", short_desc(ty)),
-        SsaRhs::ArrayLength(a) => format!("v{a}.length"),
-        SsaRhs::ArrayGet { arr, idx } => format!("v{arr}[v{idx}]"),
+        SsaRhs::NewArray { elem_ty, len } => {
+            let elem = elem_ty.strip_prefix('[').unwrap_or(elem_ty);
+            format!("new {}[{}]", short_desc(elem), vname(*len))
+        }
+        SsaRhs::CheckCast { val, ty } => format!("({}) {}", short_desc(ty), vname(*val)),
+        SsaRhs::InstanceOf { val, ty } => {
+            format!("({} instanceof {})", vname(*val), short_desc(ty))
+        }
+        SsaRhs::ArrayLength(a) => format!("{}.length", vname(*a)),
+        SsaRhs::ArrayGet { arr, idx } => format!("{}[{}]", vname(*arr), vname(*idx)),
         SsaRhs::FieldGet {
             obj, owner, name, ..
         } => match obj {
-            Some(o) => format!("v{o}.{name}"),
+            Some(o) => format!("{}.{name}", vname(*o)),
             None => format!("{}.{name}", short_desc(owner)),
         },
         SsaRhs::Invoke {
@@ -277,51 +666,62 @@ fn format_rhs(rhs: &SsaRhs) -> String {
             name,
             args,
             ..
-        } => format_invoke_expr(*kind, &short_desc(owner), name, args),
+        } => format_invoke_expr(*kind, &short_desc(owner), name, args, ctx),
         SsaRhs::InvokeCustom {
             call_site_idx,
             args,
         } => {
-            format!("invokedynamic#{call_site_idx}({})", format_args(args))
+            format!("invokedynamic#{call_site_idx}({})", format_args(args, ctx))
         }
-        SsaRhs::Binary { op, lhs, rhs } => format!("v{lhs} {op} v{rhs}"),
+        SsaRhs::Binary { op, lhs, rhs } => format!("{} {op} {}", vname(*lhs), vname(*rhs)),
         SsaRhs::BinaryLit { op, lhs, lit } => {
             if *op == "rsub" {
-                format!("{lit} - v{lhs}")
+                format!("{lit} - {}", vname(*lhs))
             } else {
-                format!("v{lhs} {op} {lit}")
+                format!("{} {op} {lit}", vname(*lhs))
             }
         }
-        SsaRhs::Unary { op, src } => format!("{op}(v{src})"),
-        SsaRhs::CaughtException => "/* caught */ exception".to_string(),
+        SsaRhs::Unary { op, src } => format!("{op}({})", vname(*src)),
+        SsaRhs::CaughtException => "e".to_string(),
         SsaRhs::Param { name, .. } => name.clone(),
-        SsaRhs::Phi(incoming) => {
-            let parts: Vec<String> = incoming.iter().map(|(_, id)| format!("v{id}")).collect();
-            format!(
-                "/* phi */ {}",
-                parts.first().cloned().unwrap_or_else(|| "0".to_string())
-            )
-        }
+        SsaRhs::Phi(incoming) => incoming
+            .first()
+            .map(|(_, id)| vname(*id))
+            .unwrap_or_else(|| "0".to_string()),
         SsaRhs::FilledNewArray { ty, args } => {
-            format!("new {}[] {{ {} }}", short_desc(ty), format_args(args))
+            let elem = ty.strip_prefix('[').unwrap_or(ty);
+            format!(
+                "new {}[] {{ {} }}",
+                short_desc(elem),
+                format_args(args, ctx)
+            )
         }
         SsaRhs::MethodHandle(idx) => format!("/* MethodHandle#{idx} */ null"),
         SsaRhs::MethodType(idx) => format!("/* MethodType#{idx} */ null"),
     }
 }
 
-fn format_invoke_expr(kind: InvokeKind, short_cls: &str, name: &str, args: &[SsaId]) -> String {
+fn format_invoke_expr(
+    kind: InvokeKind,
+    short_cls: &str,
+    name: &str,
+    args: &[SsaId],
+    ctx: Option<&VarContext>,
+) -> String {
     match kind {
         InvokeKind::Static | InvokeKind::Polymorphic => {
-            format!("{short_cls}.{name}({})", format_args(args))
+            format!("{short_cls}.{name}({})", format_args(args, ctx))
         }
         InvokeKind::Direct if name == "<init>" => {
             let rest = if args.len() > 1 { &args[1..] } else { &[] };
-            format!("new {short_cls}({})", format_args(rest))
+            format!("new {short_cls}({})", format_args(rest, ctx))
         }
         _ => {
             if let Some((&recv, rest)) = args.split_first() {
-                format!("v{recv}.{name}({})", format_args(rest))
+                let recv_str = ctx
+                    .map(|c| c.var_str(recv, 0))
+                    .unwrap_or_else(|| format!("v{recv}"));
+                format!("{recv_str}.{name}({})", format_args(rest, ctx))
             } else {
                 format!("{short_cls}.{name}()")
             }
@@ -329,9 +729,12 @@ fn format_invoke_expr(kind: InvokeKind, short_cls: &str, name: &str, args: &[Ssa
     }
 }
 
-fn format_args(args: &[SsaId]) -> String {
+fn format_args(args: &[SsaId], ctx: Option<&VarContext>) -> String {
     args.iter()
-        .map(|a| format!("v{a}"))
+        .map(|a| {
+            ctx.map(|c| c.var_str(*a, 0))
+                .unwrap_or_else(|| format!("v{a}"))
+        })
         .collect::<Vec<_>>()
         .join(", ")
 }

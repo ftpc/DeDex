@@ -51,6 +51,23 @@ pub fn decompile_method(
         .map(|t| t.to_java_name())
         .unwrap_or_else(|| "void".to_string());
 
+    let code_item_opt = if method.code_off != 0 {
+        dex.code_item(method.code_off).ok()
+    } else {
+        None
+    };
+    let debug_param_names: Vec<Option<String>> = code_item_opt
+        .as_ref()
+        .and_then(|ci| {
+            if ci.debug_info_off != 0 {
+                dex.debug_info_header(ci.debug_info_off)
+            } else {
+                None
+            }
+        })
+        .map(|dbg| dbg.1)
+        .unwrap_or_default();
+
     let params_java = mref
         .as_ref()
         .map(|m| {
@@ -61,18 +78,29 @@ pub fn decompile_method(
                     let ty = TypeDescriptor::parse(p)
                         .map(|t| t.to_java_name())
                         .unwrap_or_else(|| p.clone());
-                    format!("{ty} p{i}")
+                    let short_ty = ty.rsplit('.').next().unwrap_or(&ty);
+                    let pname = debug_param_names
+                        .get(i)
+                        .and_then(|opt| opt.as_ref())
+                        .filter(|s| {
+                            !s.is_empty()
+                                && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                        })
+                        .cloned()
+                        .unwrap_or_else(|| format!("p{i}"));
+                    format!("{short_ty} {pname}")
                 })
                 .collect::<Vec<_>>()
                 .join(", ")
         })
         .unwrap_or_default();
 
+    let ret_short = ret_java.rsplit('.').next().unwrap_or(&ret_java);
     let mods = method.access_flags.to_java_modifiers(true);
     let sig_header = if mods.is_empty() {
-        format!("{ret_java} {name}({params_java})")
+        format!("{ret_short} {name}({params_java})")
     } else {
-        format!("{mods} {ret_java} {name}({params_java})")
+        format!("{mods} {ret_short} {name}({params_java})")
     };
 
     if method.code_off == 0 {
