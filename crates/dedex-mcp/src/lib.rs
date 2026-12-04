@@ -5,10 +5,10 @@ use std::io::{self, BufRead, Write};
 use std::path::Path;
 
 use dedex_agent::analyze_billing_and_entitlements;
-use dedex_container::{decode_axml, inspect_signatures, LenientZip};
-use dedex_core::{BudgetConfig, ByteSource};
+use dedex_container::{open_package_entries, LenientZip, PackageBundle};
+use dedex_core::{detect_file_kind, AndroidFileKind, BudgetConfig, ByteSource};
 use dedex_dalvik_ir::{decode_instructions, decompile_class};
-use dedex_dex::DexFile;
+use dedex_dex::{extract_embedded_dex_slices, DexFile};
 use dedex_hybrid::inspect_hybrid_apk;
 use dedex_jni::resolve_jni_xrefs;
 use dedex_native::{decompile_native_symbol_with_mode, ElfFile, NativeLiftMode};
@@ -165,6 +165,40 @@ pub fn handle_request(id: Value, method: &str, params: &Value) -> Value {
     serde_json::to_value(resp).unwrap_or(Value::Null)
 }
 
+fn load_mcp_bundle(
+    bytes: &[u8],
+    path: &str,
+    budget: &BudgetConfig,
+) -> Result<PackageBundle, String> {
+    match detect_file_kind(bytes, Some(path)) {
+        AndroidFileKind::Apk
+        | AndroidFileKind::Aab
+        | AndroidFileKind::Xapk
+        | AndroidFileKind::Apks
+        | AndroidFileKind::Apex => open_package_entries(bytes, budget).map_err(|e| e.to_string()),
+        AndroidFileKind::Dex | AndroidFileKind::Cdex => Ok(PackageBundle {
+            dex_buffers: vec![bytes.to_vec()],
+            ..PackageBundle::default()
+        }),
+        AndroidFileKind::Vdex | AndroidFileKind::Odex | AndroidFileKind::Oat => {
+            let slices = extract_embedded_dex_slices(bytes).map_err(|e| e.to_string())?;
+            let dex_buffers = slices
+                .into_iter()
+                .map(|s| bytes[s.offset..s.offset + s.size].to_vec())
+                .collect();
+            Ok(PackageBundle {
+                dex_buffers,
+                ..PackageBundle::default()
+            })
+        }
+        AndroidFileKind::ElfSo => Ok(PackageBundle {
+            so_buffers: vec![(path.to_string(), bytes.to_vec())],
+            ..PackageBundle::default()
+        }),
+        other => Err(format!("Unsupported file format: {other:?}")),
+    }
+}
+
 fn dispatch_tool(name: &str, args: &Value) -> Result<Value, String> {
     let path = args
         .get("path")
@@ -176,30 +210,37 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value, String> {
 
     match name {
         "dedex_inspect_package" => {
-            let zip = LenientZip::parse(bytes).map_err(|e| e.to_string())?;
-            let sigs = inspect_signatures(bytes, &zip).ok();
-            let manifest = zip
-                .find_entry("AndroidManifest.xml")
-                .and_then(|e| zip.read_entry(e, &budget).ok())
-                .and_then(|raw| decode_axml(&raw).ok());
-            let hybrid = inspect_hybrid_apk(&zip, &budget);
-            Ok(json!({ "manifest": manifest, "signatures": sigs, "hybrid": hybrid }))
+            let bundle = load_mcp_bundle(bytes, path, &budget)?;
+            let hybrid = LenientZip::parse(bytes)
+                .map(|z| inspect_hybrid_apk(&z, &budget))
+                .unwrap_or_default();
+            Ok(json!({
+                "manifest": bundle.manifest,
+                "signatures": bundle.signatures,
+                "hybrid": hybrid,
+                "dex_count": bundle.dex_buffers.len(),
+                "native_lib_count": bundle.so_buffers.len(),
+            }))
         }
         "dedex_search_classes" => {
             let query = args.get("query").and_then(Value::as_str).unwrap_or("");
-            let zip = LenientZip::parse(bytes).map_err(|e| e.to_string())?;
+            let bundle = load_mcp_bundle(bytes, path, &budget)?;
             let mut matches = Vec::new();
-            for entry in zip.dex_entries() {
-                if let Ok(raw) = zip.read_entry(entry, &budget) {
-                    if let Ok(dex) = DexFile::parse(&raw) {
-                        for i in 0..dex.class_count() {
-                            if let Ok(c) = dex.class_outline(i) {
-                                if c.descriptor.contains(query) {
-                                    matches.push(c.descriptor);
+            for raw in &bundle.dex_buffers {
+                if let Ok(dex) = DexFile::parse(raw) {
+                    for i in 0..dex.class_count() {
+                        if let Ok(c) = dex.class_outline(i) {
+                            if c.descriptor.contains(query) {
+                                matches.push(c.descriptor);
+                                if matches.len() >= 500 {
+                                    break;
                                 }
                             }
                         }
                     }
+                }
+                if matches.len() >= 500 {
+                    break;
                 }
             }
             Ok(json!({ "matches": matches }))
@@ -207,54 +248,50 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value, String> {
         "dedex_decompile_class" | "dedex_decompile_method" | "dedex_verify_method" => {
             let class_filter = args.get("class").and_then(Value::as_str).unwrap_or("");
             let method_filter = args.get("method").and_then(Value::as_str);
-            let zip = LenientZip::parse(bytes).map_err(|e| e.to_string())?;
+            let bundle = load_mcp_bundle(bytes, path, &budget)?;
             let mut out = Vec::new();
-            for entry in zip.dex_entries() {
-                if let Ok(raw) = zip.read_entry(entry, &budget) {
-                    if let Ok(dex) = DexFile::parse(&raw) {
-                        for i in 0..dex.class_count() {
-                            if let Ok(outline) = dex.class_outline(i) {
-                                if outline.descriptor.contains(class_filter) {
-                                    let mut cls = decompile_class(&dex, &outline, &budget);
-                                    if let Some(mf) = method_filter {
-                                        cls.methods.retain(|m| m.data.name.contains(mf));
-                                    }
-                                    if name == "dedex_verify_method" {
-                                        cls.methods = cls
-                                            .methods
-                                            .into_iter()
-                                            .map(|m| verify_and_heal_method(m, None))
-                                            .collect();
-                                    }
-                                    if !cls.methods.is_empty() || method_filter.is_none() {
-                                        out.push(cls);
+            for raw in &bundle.dex_buffers {
+                if let Ok(dex) = DexFile::parse(raw) {
+                    for i in 0..dex.class_count() {
+                        if let Ok(outline) = dex.class_outline(i) {
+                            if outline.descriptor.contains(class_filter) {
+                                let mut cls = decompile_class(&dex, &outline, &budget);
+                                if let Some(mf) = method_filter {
+                                    cls.methods.retain(|m| m.data.name.contains(mf));
+                                }
+                                if name == "dedex_verify_method" {
+                                    cls.methods = cls
+                                        .methods
+                                        .into_iter()
+                                        .map(|m| verify_and_heal_method(m, None))
+                                        .collect();
+                                }
+                                if !cls.methods.is_empty() || method_filter.is_none() {
+                                    out.push(cls);
+                                    if out.len() >= 25 {
+                                        break;
                                     }
                                 }
                             }
                         }
                     }
                 }
+                if out.len() >= 25 {
+                    break;
+                }
             }
             Ok(json!({ "classes": out }))
         }
         "dedex_jni_xrefs" => {
-            let zip = LenientZip::parse(bytes).map_err(|e| e.to_string())?;
-            let dex_bufs: Vec<Vec<u8>> = zip
-                .dex_entries()
-                .into_iter()
-                .filter_map(|e| zip.read_entry(e, &budget).ok())
-                .collect();
-            let lib_bufs: Vec<(String, Vec<u8>)> = zip
-                .native_lib_entries()
-                .into_iter()
-                .filter_map(|e| zip.read_entry(e, &budget).ok().map(|b| (e.name.clone(), b)))
-                .collect();
-            let dex_parsed: Vec<DexFile<'_>> = dex_bufs
+            let bundle = load_mcp_bundle(bytes, path, &budget)?;
+            let dex_parsed: Vec<DexFile<'_>> = bundle
+                .dex_buffers
                 .iter()
                 .filter_map(|b| DexFile::parse(b).ok())
                 .collect();
             let dex_refs: Vec<&DexFile<'_>> = dex_parsed.iter().collect();
-            let lib_parsed: Vec<(String, ElfFile<'_>)> = lib_bufs
+            let lib_parsed: Vec<(String, ElfFile<'_>)> = bundle
+                .so_buffers
                 .iter()
                 .filter_map(|(n, b)| ElfFile::parse(b).ok().map(|e| (n.clone(), e)))
                 .collect();
@@ -264,58 +301,67 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value, String> {
         }
         "dedex_decompile_native" => {
             let fn_name = args.get("symbol").and_then(Value::as_str).unwrap_or("");
+            let lib_filter = args.get("lib").and_then(Value::as_str).unwrap_or("");
             let mode = match args.get("mode").and_then(Value::as_str) {
                 Some("fast") => NativeLiftMode::Fast,
                 Some("deep") => NativeLiftMode::Deep,
                 _ => NativeLiftMode::AutoCascade,
             };
-            let elf = ElfFile::parse(bytes).map_err(|e| e.to_string())?;
-            let results: Vec<_> = elf
-                .dynamic_symbols
-                .iter()
-                .filter(|s| s.is_defined && s.is_function && s.name.contains(fn_name))
-                .map(|s| decompile_native_symbol_with_mode(&elf, s, None, &budget, mode))
-                .collect();
+            let bundle = load_mcp_bundle(bytes, path, &budget)?;
+            let mut results = Vec::new();
+            for (lib_name, raw) in &bundle.so_buffers {
+                if !lib_filter.is_empty() && !lib_name.contains(lib_filter) {
+                    continue;
+                }
+                if let Ok(elf) = ElfFile::parse(raw) {
+                    for sym in elf
+                        .dynamic_symbols
+                        .iter()
+                        .filter(|s| s.is_defined && s.is_function && s.name.contains(fn_name))
+                        .take(50)
+                    {
+                        results.push(decompile_native_symbol_with_mode(
+                            &elf, sym, None, &budget, mode,
+                        ));
+                    }
+                }
+            }
             Ok(json!({ "functions": results }))
         }
         "dedex_emulate_decrypt" => {
             let class_filter = args.get("class").and_then(Value::as_str).unwrap_or("");
             let method_filter = args.get("method").and_then(Value::as_str).unwrap_or("");
             let seed = args.get("seed").and_then(Value::as_i64).unwrap_or(0);
-            let zip = LenientZip::parse(bytes).map_err(|e| e.to_string())?;
+            let bundle = load_mcp_bundle(bytes, path, &budget)?;
             let emu = DalvikMicroEmulator::default();
-            for entry in zip.dex_entries() {
-                if let Ok(raw) = zip.read_entry(entry, &budget) {
-                    if let Ok(dex) = DexFile::parse(&raw) {
-                        for i in 0..dex.class_count() {
-                            if let Ok(outline) = dex.class_outline(i) {
-                                if !outline.descriptor.contains(class_filter) {
-                                    continue;
-                                }
-                                for m in outline
-                                    .direct_methods
-                                    .iter()
-                                    .chain(outline.virtual_methods.iter())
-                                {
-                                    let mname = dex
-                                        .method_ref(m.method_idx)
-                                        .map(|mr| mr.name)
-                                        .unwrap_or_default();
-                                    if mname.contains(method_filter) && m.code_off != 0 {
-                                        if let Ok(ci) = dex.code_item(m.code_off) {
-                                            let insns = decode_instructions(
-                                                &ci.insns,
-                                                budget.max_instructions,
-                                            );
-                                            let outcome = emu
-                                                .execute(&insns, &[(0, EmuValue::Int(seed))])
-                                                .map_err(|e| e.to_string())?;
-                                            return Ok(json!({
-                                                "class": outline.descriptor,
-                                                "method": mname,
-                                                "outcome": outcome
-                                            }));
-                                        }
+            for raw in &bundle.dex_buffers {
+                if let Ok(dex) = DexFile::parse(raw) {
+                    for i in 0..dex.class_count() {
+                        if let Ok(outline) = dex.class_outline(i) {
+                            if !outline.descriptor.contains(class_filter) {
+                                continue;
+                            }
+                            for m in outline
+                                .direct_methods
+                                .iter()
+                                .chain(outline.virtual_methods.iter())
+                            {
+                                let mname = dex
+                                    .method_ref(m.method_idx)
+                                    .map(|mr| mr.name)
+                                    .unwrap_or_default();
+                                if mname.contains(method_filter) && m.code_off != 0 {
+                                    if let Ok(ci) = dex.code_item(m.code_off) {
+                                        let insns =
+                                            decode_instructions(&ci.insns, budget.max_instructions);
+                                        let outcome = emu
+                                            .execute(&insns, &[(0, EmuValue::Int(seed))])
+                                            .map_err(|e| e.to_string())?;
+                                        return Ok(json!({
+                                            "class": outline.descriptor,
+                                            "method": mname,
+                                            "outcome": outcome
+                                        }));
                                     }
                                 }
                             }
@@ -326,22 +372,15 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value, String> {
             Err("no matching method with code_item found".to_string())
         }
         "dedex_analyze_billing" => {
-            let zip = LenientZip::parse(bytes).map_err(|e| e.to_string())?;
-            let manifest = zip
-                .find_entry("AndroidManifest.xml")
-                .and_then(|e| zip.read_entry(e, &budget).ok())
-                .and_then(|raw| decode_axml(&raw).ok());
-            let dex_bufs: Vec<Vec<u8>> = zip
-                .dex_entries()
-                .into_iter()
-                .filter_map(|e| zip.read_entry(e, &budget).ok())
-                .collect();
-            let parsed_dex: Vec<DexFile<'_>> = dex_bufs
+            let bundle = load_mcp_bundle(bytes, path, &budget)?;
+            let parsed_dex: Vec<DexFile<'_>> = bundle
+                .dex_buffers
                 .iter()
                 .filter_map(|b| DexFile::parse(b).ok())
                 .collect();
             let dex_refs: Vec<&DexFile<'_>> = parsed_dex.iter().collect();
-            let report = analyze_billing_and_entitlements(manifest.as_ref(), &dex_refs, &budget);
+            let report =
+                analyze_billing_and_entitlements(bundle.manifest.as_ref(), &dex_refs, &budget);
             Ok(json!(report))
         }
         _ => Err(format!("unknown tool: {name}")),

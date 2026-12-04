@@ -1,6 +1,21 @@
 # Release Notes — DeDex
 
-## v0.1.1 (Accuracy, Verification & IDE Polish)
+<p align="center">
+  <img src="images/DeDex%20Neon%20Android%20Decompiler%20Banner.png" alt="DeDex Neon Android Decompiler Banner" width="740" />
+</p>
+
+## v0.1.1 (Human-Readable Decompilation, Before/After Verification & IDE Polish)
+
+- **Human-Readable Decompiler & Decoder Fixes (`dedex-dalvik-ir`, `dedex-native`):**
+  - Fixed `double` arithmetic `% 11` mis-decoding (`0xab..=0xaf`, `0xcb..=0xcf`), `rsub-int` operand order (`lit - lhs`), and quickened Dalvik/CDEX opcodes (`0x73`, `0xe3..=0xf2`).
+  - Added `debug_info_header` parameter names, type-aware variable naming, sorted `import` emission in `recompilable.rs`, single-use expression inlining, `NewInstance` + `<init>` collapsing, Kotlin `Intrinsics.check*` stripping, `null`/`boolean` constant typing, recursive `if/else` structuring, and `switch` `break;` pruning.
+  - Fixed C99 `void` returns and missing `j*` / `j*Array` typedefs in `dedex-native`, added ARM64 branch target `loc_{pc:x}:` labels, masked ARMv7 Thumb bit `0`, and fixed `AutoCascade` fallback.
+- **Before-and-After Equivalence Verification (`dedex-verify`, `dedex-cli`, `dedex-ui`):**
+  - Added `verify_before_and_after_java` comparing **Before (DEX `DalvikMicroEmulator` + `SandboxHeap`)** vs. **After (`SsaInterpreter` + compiled `.class` executed on `java` JVM)**, with a per-seed **Before (DEX) | After (SSA) | After (JVM) | Match** table in `dedex-ui` (`RightTab::Reverification`).
+  - Added `SandboxHeap` / `SsaHeap` support for arrays, objects, fields, `CheckCast`, `InstanceOf`, `Phi`, and real `DexFile` string resolution.
+- **Container, JNI, Hybrid, MCP & IDE Reliability (`dedex-container`, `dedex-jni`, `dedex-hybrid`, `dedex-mcp`, `dedex-ui`):**
+  - Added `open_package_entries` with recursive nested-`.apk` extraction for `.xapk`/`.apks`/`.apkm`, `.aab` manifest `debuggable`/`allowBackup`/`xml_text` reconstruction, unified `load_mcp_bundle` across all 9 MCP tools, and `JNINativeMethod` table scanning for `RegisterNatives`.
+  - Added async O(1) class/SO decompilation, bottom-right live progress bar, VS Code-style viewers (`.csv` table/raw, `.html`, `.xml`, `.json`, `.class`, `.txt`), JNI Xrefs filtering + Split APK `.so` loader, APK signature `SHA-256`/`SHA-1`/`MD5` fingerprints, and async Terminal & Billing Audit (`31/31` unit tests passing, `0` clippy warnings).
 
 - **Dalvik, CDEX & IR Accuracy (`dedex-dex`, `dedex-dalvik-ir`, `dedex-core`):**
   - Wired Compact DEX (`cdex`) `code_item` preheader decoding, `debug_info_item` header parsing, 6-byte CESU-8 surrogate decoding, `@kotlin.Metadata` `BitEncoding` unpacking, and overload-safe `ProguardMapping::retrace_method_with_params`.

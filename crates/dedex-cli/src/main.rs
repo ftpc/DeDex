@@ -148,7 +148,12 @@ fn main() -> ExitCode {
         "hybrid" => cmd_hybrid(target, as_json),
         "arsc" => cmd_arsc(target, as_json),
         "search" => {
-            let query = args.get(3).map(String::as_str).unwrap_or("");
+            let query = args
+                .iter()
+                .skip(3)
+                .find(|a| !a.starts_with("--"))
+                .map(String::as_str)
+                .unwrap_or("");
             let fuzzy = args.iter().any(|a| a == "--fuzzy");
             cmd_search(target, query, fuzzy, as_json)
         }
@@ -226,6 +231,16 @@ fn cmd_search(target: &str, query: &str, fuzzy: bool, as_json: bool) -> ExitCode
     } else if let Ok(dex) = DexFile::parse(bytes) {
         for i in 0..dex.class_count() {
             if let Ok(c) = dex.class_outline(i) {
+                for m in c.direct_methods.iter().chain(c.virtual_methods.iter()) {
+                    if let Ok(mr) = dex.method_ref(m.method_idx) {
+                        index.insert(IndexedItem {
+                            kind: "method",
+                            text: format!("{}::{}", c.descriptor, mr.name),
+                            source: target.to_string(),
+                            offset: Some(m.code_off as u64),
+                        });
+                    }
+                }
                 index.insert(IndexedItem {
                     kind: "class",
                     text: c.descriptor,
@@ -330,9 +345,9 @@ fn cmd_reverify(
                         .unwrap_or_else(|_| format!("method_{}", m.method_idx));
                     let res = reverify_method_equivalence(&m_name, &insns, &ssa);
                     report.total_methods += 1;
-                    if res.divergences.is_empty() {
+                    if res.status == dedex_core::VerificationStatus::Verified {
                         report.verified_methods += 1;
-                    } else {
+                    } else if !res.divergences.is_empty() {
                         report.diverged_methods += 1;
                     }
                     report.results.push(res);
@@ -466,6 +481,12 @@ fn cmd_learn(subcmd: &str, apply: bool, as_json: bool) -> ExitCode {
                     r.promoted = true;
                 }
                 results.push(res);
+            }
+            if apply {
+                let _ = std::fs::create_dir_all(".dedex");
+                if let Ok(rules_json) = serde_json::to_string_pretty(&rules) {
+                    let _ = std::fs::write(".dedex/promoted_rules.json", rules_json);
+                }
             }
             if as_json {
                 if let Ok(j) = serde_json::to_string_pretty(&results) {
@@ -898,15 +919,12 @@ fn cmd_decomp(
     let mut dex_buffers: Vec<Vec<u8>> = Vec::new();
     match kind {
         AndroidFileKind::Apk
+        | AndroidFileKind::Aab
         | AndroidFileKind::Xapk
         | AndroidFileKind::Apks
         | AndroidFileKind::Apex => {
-            if let Ok(zip) = LenientZip::parse(bytes) {
-                for entry in zip.dex_entries() {
-                    if let Ok(buf) = zip.read_entry(entry, &budget) {
-                        dex_buffers.push(buf);
-                    }
-                }
+            if let Ok(bundle) = dedex_container::open_package_entries(bytes, &budget) {
+                dex_buffers = bundle.dex_buffers;
             }
         }
         AndroidFileKind::Dex | AndroidFileKind::Cdex => {

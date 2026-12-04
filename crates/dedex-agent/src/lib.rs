@@ -80,17 +80,37 @@ pub fn triage_package(path: &Path, corpus_path: Option<&Path>) -> Result<TriageR
                 }
                 for idx in 0..dex.class_count() {
                     if let Ok(outline) = dex.class_outline(idx) {
+                        let all_encoded: Vec<_> = outline
+                            .direct_methods
+                            .iter()
+                            .chain(outline.virtual_methods.iter())
+                            .collect();
                         let cls = decompile_class(&dex, &outline, &budget);
-                        for m in cls.methods {
+                        for (m_pos, m) in cls.methods.into_iter().enumerate() {
                             total_methods += 1;
                             let healed = verify_and_heal_method(m, None);
                             if healed.tier_used == Tier::Tier1Structured {
                                 tier1_methods += 1;
                             } else {
                                 fallback_methods += 1;
+                                let decoded = all_encoded
+                                    .get(m_pos)
+                                    .and_then(|em| {
+                                        if em.code_off != 0 {
+                                            dex.code_item(em.code_off).ok().map(|ci| {
+                                                dedex_dalvik_ir::decode_instructions(
+                                                    &ci.insns,
+                                                    budget.max_instructions,
+                                                )
+                                            })
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .unwrap_or_default();
                                 let fp = fingerprint_method(
-                                    &[],
-                                    0,
+                                    &decoded,
+                                    decoded.len().max(1),
                                     healed.tier_used,
                                     format!("fallback in {}", healed.data.name),
                                 );

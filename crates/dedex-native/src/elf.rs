@@ -250,6 +250,11 @@ impl<'a> ElfFile<'a> {
 
     /// Converts a virtual address (`vaddr`) to a file offset using `PT_LOAD` segments or section mappings.
     pub fn vaddr_to_offset(&self, vaddr: u64) -> Option<usize> {
+        let vaddr = if matches!(self.abi, AndroidAbi::ArmeabiV7a) {
+            vaddr & !1
+        } else {
+            vaddr
+        };
         for seg in &self.segments {
             if vaddr >= seg.vaddr && vaddr < seg.vaddr.saturating_add(seg.filesz) {
                 let off = seg.offset.saturating_add(vaddr - seg.vaddr);

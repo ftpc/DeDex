@@ -127,10 +127,26 @@ pub fn decompile_native_symbol_with_mode(
         NativeLiftMode::Deep => lift_symbol_internal(elf, sym, c_signature_override, budget, true),
         NativeLiftMode::AutoCascade => {
             let deep = lift_symbol_internal(elf, sym, c_signature_override, budget, true);
-            if deep.tier_used != Tier::Tier5SmaliRaw {
+            let total = deep.data.nir_ops.len().max(1);
+            let raw_cnt = deep
+                .data
+                .nir_ops
+                .iter()
+                .filter(|op| matches!(op, NirOp::RawInsn { .. }))
+                .count();
+            if deep.tier_used != Tier::Tier5SmaliRaw && raw_cnt * 10 <= total * 9 {
                 return deep;
             }
             let mut fast = lift_symbol_internal(elf, sym, c_signature_override, budget, false);
+            let fast_raw = fast
+                .data
+                .nir_ops
+                .iter()
+                .filter(|op| matches!(op, NirOp::RawInsn { .. }))
+                .count();
+            if deep.tier_used != Tier::Tier5SmaliRaw && fast_raw >= raw_cnt {
+                return deep;
+            }
             fast.assumptions.push(Assumption {
                 kind: AssumptionKind::BudgetFallback,
                 message: "Deep native lift fell back to Fast mode".to_string(),
@@ -174,6 +190,8 @@ fn lift_symbol_internal(
         match elf.abi {
             AndroidAbi::Arm64V8a => {
                 let insn_count = (code_slice.len() / 4).min(budget.max_instructions);
+                let mut decoded_arm64 = Vec::with_capacity(insn_count);
+                let mut branch_targets = std::collections::HashSet::new();
                 for i in 0..insn_count {
                     let word = u32::from_le_bytes([
                         code_slice[i * 4],
@@ -187,6 +205,15 @@ fn lift_symbol_internal(
                     } else {
                         lift_aarch64_word(pc, word)
                     };
+                    if let NirOp::Branch { target, .. } = &op {
+                        branch_targets.insert(*target);
+                    }
+                    decoded_arm64.push((pc, op));
+                }
+                for (pc, op) in decoded_arm64 {
+                    if branch_targets.contains(&pc) && !matches!(op, NirOp::Ret) {
+                        c_body.push_str(&format!("  loc_{pc:x}:\n"));
+                    }
                     match &op {
                         NirOp::Ret => {
                             c_body.push_str(&format!("  loc_{pc:x}:\n    return x0;\n"));
@@ -814,6 +841,7 @@ pub fn emit_recompilable_c_unit(
     let sig = c_signature_override
         .map(str::to_string)
         .unwrap_or_else(|| format!("int64_t {fn_ident}(void* arg0, void* arg1)"));
+    let is_void_return = sig.starts_with("void ") || sig.contains(" void ");
     let ret_reg = default_ret_reg(hir.abi);
     let (regs, _) = collect_c_regs_and_calls(hir);
 
@@ -911,7 +939,11 @@ pub fn emit_recompilable_c_unit(
                 }
             }
             NirOp::Ret => {
-                out.push_str(&format!("    return {ret_reg};\n"));
+                if is_void_return {
+                    out.push_str("    return;\n");
+                } else {
+                    out.push_str(&format!("    return {ret_reg};\n"));
+                }
                 has_return = true;
                 break;
             }
@@ -922,7 +954,11 @@ pub fn emit_recompilable_c_unit(
     }
 
     if !has_return {
-        out.push_str(&format!("    return {ret_reg};\n"));
+        if is_void_return {
+            out.push_str("    return;\n");
+        } else {
+            out.push_str(&format!("    return {ret_reg};\n"));
+        }
     }
     out.push_str("}\n");
     out
@@ -963,10 +999,23 @@ typedef int32_t jint;
 typedef int64_t jlong;
 typedef uint8_t jboolean;
 typedef int8_t jbyte;
+typedef int16_t jshort;
+typedef uint16_t jchar;
+typedef float jfloat;
+typedef double jdouble;
 typedef void* jobject;
 typedef void* jclass;
 typedef void* jstring;
+typedef void* jthrowable;
+typedef void* jbooleanArray;
 typedef void* jbyteArray;
+typedef void* jshortArray;
+typedef void* jcharArray;
+typedef void* jintArray;
+typedef void* jlongArray;
+typedef void* jfloatArray;
+typedef void* jdoubleArray;
+typedef void* jobjectArray;
 typedef struct {
     const void* functions;
 } JNIEnv;

@@ -57,11 +57,15 @@ pub struct ConsolePanelState {
     pub height: f32,
     pub tabs: Vec<TerminalTab>,
     pub active_tab: usize,
+    pub pending: usize,
     next_id: usize,
+    term_tx: mpsc::Sender<(usize, String)>,
+    term_rx: mpsc::Receiver<(usize, String)>,
 }
 
 impl Default for ConsolePanelState {
     fn default() -> Self {
+        let (term_tx, term_rx) = mpsc::channel();
         let mut s = Self {
             visible: true,
             minimized: false,
@@ -69,7 +73,10 @@ impl Default for ConsolePanelState {
             height: 210.0,
             tabs: Vec::new(),
             active_tab: 0,
+            pending: 0,
             next_id: 1,
+            term_tx,
+            term_rx,
         };
         s.add_tab(TerminalKind::DedexCli);
         s
@@ -125,29 +132,54 @@ impl ConsolePanelState {
         if cmd_text.is_empty() {
             return;
         }
+        let kind = tab.kind;
         tab.output.push_str(&format!("\n> {cmd_text}\n"));
         tab.input.clear();
 
-        let result = match tab.kind {
-            TerminalKind::DedexCli => run_dedex_cli_command(&cmd_text),
-            TerminalKind::Cmd => run_shell("cmd", &["/C", &cmd_text]),
-            TerminalKind::PowerShell => {
-                let effective = if cmd_text.starts_with("adb ") && adb_path != "adb" {
-                    cmd_text.replacen("adb", adb_path, 1)
-                } else {
-                    cmd_text
-                };
-                run_shell("powershell", &["-NoProfile", "-Command", &effective])
+        let tab_idx = self.active_tab;
+        let tx = self.term_tx.clone();
+        let adb = adb_path.to_string();
+        self.pending += 1;
+        std::thread::spawn(move || {
+            let result = match kind {
+                TerminalKind::DedexCli => run_dedex_cli_command(&cmd_text),
+                TerminalKind::Cmd => run_shell("cmd", &["/C", &cmd_text]),
+                TerminalKind::PowerShell => {
+                    let effective = if cmd_text.starts_with("adb ") && adb != "adb" {
+                        cmd_text.replacen("adb", &adb, 1)
+                    } else {
+                        cmd_text
+                    };
+                    run_shell("powershell", &["-NoProfile", "-Command", &effective])
+                }
+                TerminalKind::AdbShell => {
+                    let args: Vec<&str> = cmd_text.split_whitespace().collect();
+                    run_shell(&adb, &args)
+                }
+            };
+            let _ = tx.send((tab_idx, result));
+        });
+    }
+
+    /// Drains completed background terminal commands into their tabs.
+    pub fn poll_output(&mut self) -> bool {
+        let mut received = false;
+        while let Ok((tab_idx, result)) = self.term_rx.try_recv() {
+            self.pending = self.pending.saturating_sub(1);
+            received = true;
+            let target_idx = if tab_idx < self.tabs.len() {
+                tab_idx
+            } else {
+                0
+            };
+            if let Some(tab) = self.tabs.get_mut(target_idx) {
+                tab.output.push_str(&result);
+                if !tab.output.ends_with('\n') {
+                    tab.output.push('\n');
+                }
             }
-            TerminalKind::AdbShell => {
-                let args: Vec<&str> = cmd_text.split_whitespace().collect();
-                run_shell(adb_path, &args)
-            }
-        };
-        tab.output.push_str(&result);
-        if !tab.output.ends_with('\n') {
-            tab.output.push('\n');
         }
+        received
     }
 
     /// Appends a pre-formatted output block (e.g., from an ADB or Gradle menu action).

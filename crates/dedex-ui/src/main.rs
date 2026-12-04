@@ -7,7 +7,8 @@ mod syntax;
 mod terminal;
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
@@ -15,15 +16,14 @@ use dedex_agent::cve_scan::scan_rodata_advisories;
 use dedex_agent::playbook::{run_security_playbook, AuditFinding};
 use dedex_agent::{analyze_billing_and_entitlements, BillingEntitlementReport};
 use dedex_container::{
-    decode_aab_manifest_proto, decode_axml, inspect_signatures, LenientZip, ManifestSummary,
-    SignatureReport,
+    decode_axml, open_package_entries, LenientZip, ManifestSummary, SignatureReport,
 };
 use dedex_core::{
     detect_file_kind, sanitize_export_path, AndroidFileKind, BudgetConfig, ByteSource, IndexedItem,
     SymbolIndex, Tier, VerificationStatus,
 };
 use dedex_dalvik_ir::{
-    decode_instructions, decompile_class, emit_recompilable_java_unit, lift_to_ssa,
+    decode_instructions, decompile_class, emit_recompilable_java_unit, lift_to_ssa_with_params,
     ControlFlowGraph, DecompiledClass,
 };
 use dedex_dex::{extract_embedded_dex_slices, DexFile, ProguardMapping};
@@ -35,8 +35,8 @@ use dedex_native::{
     NativeFunctionHir,
 };
 use dedex_verify::{
-    reverify_method_equivalence, verify_and_heal_method, DalvikMicroEmulator, EmuValue,
-    MethodReverifyResult,
+    reverify_method_equivalence, verify_and_heal_method, verify_before_and_after_java,
+    BeforeAfterReport, DalvikMicroEmulator, EmuValue, MethodReverifyResult,
 };
 use dialogs::{
     installed_decompilers, show_dialog, ActiveDialog, KeystoreConfig, MarketplaceAction,
@@ -44,7 +44,7 @@ use dialogs::{
 };
 use eframe::egui;
 use project::{
-    decompile_whole_package_with_progress, export_dedex_project, export_gradle_project,
+    decompile_whole_package_with_archive, export_dedex_project, export_gradle_project,
     import_dedex_project, DedexProject,
 };
 use serde::{Deserialize, Serialize};
@@ -548,6 +548,7 @@ pub struct DedexApp {
     open_tabs: Vec<OpenClassTab>,
     active_center_tab: usize,
     last_reverify: Option<MethodReverifyResult>,
+    last_before_after: Option<BeforeAfterReport>,
     emu_seed_input: String,
     last_emu_output: Option<(String, String, usize, Vec<String>, bool)>,
     left_tab: LeftTab,
@@ -593,6 +594,10 @@ pub struct DedexApp {
     tab_tx: mpsc::Sender<OpenClassTab>,
     tab_rx: mpsc::Receiver<OpenClassTab>,
     tab_loading: bool,
+    billing_tx: mpsc::Sender<BillingEntitlementReport>,
+    billing_rx: mpsc::Receiver<BillingEntitlementReport>,
+    cancel_flag: Arc<AtomicBool>,
+    active_decompile_out_dir: Option<PathBuf>,
     tool_downloads: HashMap<String, ToolDownloadState>,
 }
 
@@ -602,6 +607,7 @@ impl Default for DedexApp {
         let (prog_tx, prog_rx) = mpsc::channel();
         let (pkg_tx, pkg_rx) = mpsc::channel();
         let (tab_tx, tab_rx) = mpsc::channel();
+        let (billing_tx, billing_rx) = mpsc::channel();
         let corpus_count = FailureCorpus::load(Path::new(".dedex/failure_corpus.json"))
             .map(|c| c.entries.len())
             .unwrap_or(0);
@@ -628,6 +634,7 @@ impl Default for DedexApp {
             open_tabs: Vec::new(),
             active_center_tab: 0,
             last_reverify: None,
+            last_before_after: None,
             emu_seed_input: "0".to_string(),
             last_emu_output: None,
             left_tab: LeftTab::ProjectExplorer,
@@ -673,6 +680,10 @@ impl Default for DedexApp {
             tab_tx,
             tab_rx,
             tab_loading: false,
+            billing_tx,
+            billing_rx,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            active_decompile_out_dir: None,
             tool_downloads: HashMap::new(),
         }
     }
@@ -767,30 +778,16 @@ impl DedexApp {
                 | AndroidFileKind::Xapk
                 | AndroidFileKind::Apks
                 | AndroidFileKind::Apex => {
+                    loaded_archive_raw = Some(bytes.to_vec());
+                    if let Ok(bundle) = open_package_entries(bytes, &budget) {
+                        archive_files = bundle.archive_files;
+                        signatures = bundle.signatures;
+                        manifest = bundle.manifest;
+                        loaded_dex_buffers = bundle.dex_buffers;
+                        lib_buffers = bundle.so_buffers;
+                    }
                     if let Ok(zip) = LenientZip::parse(bytes) {
-                        loaded_archive_raw = Some(bytes.to_vec());
-                        archive_files = zip.entries().iter().map(|e| e.name.clone()).collect();
-                        signatures = inspect_signatures(bytes, &zip).ok();
-                        manifest = zip
-                            .find_entry("AndroidManifest.xml")
-                            .and_then(|e| zip.read_entry(e, &budget).ok())
-                            .and_then(|raw| decode_axml(&raw).ok())
-                            .or_else(|| {
-                                zip.find_entry("base/manifest/AndroidManifest.xml")
-                                    .and_then(|e| zip.read_entry(e, &budget).ok())
-                                    .and_then(|raw| decode_aab_manifest_proto(&raw).ok())
-                            });
                         hybrid = inspect_hybrid_apk(&zip, &budget);
-                        for entry in zip.dex_entries() {
-                            if let Ok(raw) = zip.read_entry(entry, &budget) {
-                                loaded_dex_buffers.push(raw);
-                            }
-                        }
-                        for entry in zip.native_lib_entries() {
-                            if let Ok(raw) = zip.read_entry(entry, &budget) {
-                                lib_buffers.push((entry.name.clone(), raw));
-                            }
-                        }
                     }
                 }
                 AndroidFileKind::Dex | AndroidFileKind::Cdex => {
@@ -1263,20 +1260,26 @@ impl DedexApp {
         let hybrid = self.hybrid.clone();
         let dex_buffers = Arc::clone(&self.loaded_dex_buffers);
         let so_buffers = Arc::clone(&self.loaded_so_buffers);
+        let archive_raw = self.loaded_archive_raw.clone();
         let jni_xrefs = self.jni_xrefs.clone();
         let tx = self.prog_tx.clone();
+        self.cancel_flag.store(false, Ordering::Relaxed);
+        let cancel = Arc::clone(&self.cancel_flag);
+        self.active_decompile_out_dir = Some(out_root.clone());
         self.status_progress = Some((0.05, "Starting whole-package decompile...".to_string()));
         self.status_msg = format!("Decompiling whole package to {}...", out_root.display());
         std::thread::spawn(move || {
             let tx_prog = tx.clone();
-            match decompile_whole_package_with_progress(
+            match decompile_whole_package_with_archive(
                 &out_root,
                 manifest.as_ref(),
                 &hybrid,
                 &dex_buffers,
                 &so_buffers,
                 &jni_xrefs,
+                archive_raw.as_deref(),
                 &budget,
+                Some(cancel.as_ref()),
                 move |progress, status| {
                     let _ = tx_prog.send(ProgressMsg::Update {
                         tool_id: "__status__".to_string(),
@@ -1286,18 +1289,28 @@ impl DedexApp {
                 },
             ) {
                 Ok(stats) => {
-                    let msg = format!(
-                        "Decompiled whole package to {}: {} Java classes, {} Smali units, {} native .so libs",
-                        out_root.display(),
-                        stats.classes_written,
-                        stats.smali_written,
-                        stats.native_libs_written
-                    );
+                    let msg = if stats.cancelled {
+                        format!(
+                            "Decompile stopped by user ({} Java classes, {} extracted files written to {}).",
+                            stats.classes_written,
+                            stats.extracted_files_written,
+                            out_root.display()
+                        )
+                    } else {
+                        format!(
+                            "Decompiled project to {}: {} Java classes, {} Smali units, {} native .so libs, {} resource/asset files",
+                            out_root.display(),
+                            stats.classes_written,
+                            stats.smali_written,
+                            stats.native_libs_written,
+                            stats.extracted_files_written
+                        )
+                    };
                     let _ = tx.send(ProgressMsg::Finished {
                         tool_id: "__status__".to_string(),
                         title: "Decompile Whole Package".to_string(),
                         output: msg,
-                        success: true,
+                        success: !stats.cancelled,
                     });
                 }
                 Err(e) => {
@@ -1331,11 +1344,17 @@ impl DedexApp {
                         .dalvik_parts()
                         .map(|(_, j, _)| j.to_string())
                         .unwrap_or_default();
-                    let rel = refreshed
+                    let simple = refreshed
                         .dalvik_parts()
-                        .map(|(d, _, _)| d.java_name.replace('.', "/").replace('$', "_"))
+                        .map(|(d, _, _)| {
+                            d.java_name
+                                .rsplit('.')
+                                .next()
+                                .unwrap_or(&d.java_name)
+                                .replace('$', "_")
+                        })
                         .unwrap_or_else(|| "Class".to_string());
-                    if let Ok(dest) = sanitize_export_path(&single_dir, &format!("{rel}.java")) {
+                    if let Ok(dest) = sanitize_export_path(&single_dir, &format!("{simple}.java")) {
                         if let Some(p) = dest.parent() {
                             let _ = std::fs::create_dir_all(p);
                         }
@@ -1434,10 +1453,12 @@ impl DedexApp {
         let Some(tab) = self.active_tab().cloned() else {
             return;
         };
-        let Some((_, _, m_idx)) = tab.dalvik_parts() else {
+        let Some((decompiled, recomp_java, m_idx)) = tab.dalvik_parts() else {
             self.status_msg = "Reverification applies to Dalvik class methods.".to_string();
             return;
         };
+        let java_cls_name = decompiled.java_name.clone();
+        let recomp_java_owned = recomp_java.to_string();
         let desc = tab.descriptor;
         let budget = self.current_budget();
         for raw in self.loaded_dex_buffers.iter() {
@@ -1456,20 +1477,46 @@ impl DedexApp {
                                     if let Ok(cfg) = ControlFlowGraph::build_with_code_item(
                                         &insns, &code_item, &budget,
                                     ) {
-                                        let ssa = lift_to_ssa(&cfg, &dex);
+                                        let ssa = lift_to_ssa_with_params(
+                                            &cfg,
+                                            &dex,
+                                            Some(&code_item),
+                                            Some(m),
+                                        );
                                         let name = dex
                                             .method_ref(m.method_idx)
                                             .map(|r| r.name)
                                             .unwrap_or_else(|_| "method".to_string());
                                         let res = reverify_method_equivalence(&name, &insns, &ssa);
+                                        let first_param = code_item
+                                            .registers_size
+                                            .saturating_sub(code_item.ins_size);
+                                        let is_static =
+                                            m.access_flags.has(dedex_core::AccessFlags::STATIC);
+                                        let ba = verify_before_and_after_java(
+                                            &name,
+                                            &insns,
+                                            &ssa,
+                                            Some(&dex),
+                                            first_param,
+                                            if is_static {
+                                                Some(java_cls_name.as_str())
+                                            } else {
+                                                None
+                                            },
+                                            if is_static { Some(name.as_str()) } else { None },
+                                            if is_static {
+                                                Some(recomp_java_owned.as_str())
+                                            } else {
+                                                None
+                                            },
+                                        );
                                         self.status_msg = format!(
-                                            "Reverified '{}': {:?} ({} seeds, {} divergences)",
-                                            res.method_name,
-                                            res.status,
-                                            res.tests_run,
-                                            res.divergences.len()
+                                            "Reverified '{}': {}",
+                                            ba.method_name, ba.verdict
                                         );
                                         self.last_reverify = Some(res);
+                                        self.last_before_after = Some(ba);
                                         self.right_tab = RightTab::Reverification;
                                     }
                                 }
@@ -1588,11 +1635,9 @@ impl DedexApp {
         let stem = Path::new(&p)
             .file_stem()
             .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
             .unwrap_or("app");
-        let safe_stem: String = stem
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-            .collect();
+        let safe_stem = sanitize_c_identifier(stem);
         let dir = format!("dedex_out/{safe_stem}_apktool");
         if !Path::new(&dir).is_dir() {
             self.status_msg = format!(
@@ -1618,11 +1663,9 @@ impl DedexApp {
         let stem = Path::new(&p)
             .file_stem()
             .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
             .unwrap_or("app");
-        let safe_stem: String = stem
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-            .collect();
+        let safe_stem = sanitize_c_identifier(stem);
         let apktool_dir = format!("dedex_out\\{safe_stem}_apktool");
         if !Path::new(&apktool_dir).exists() {
             self.status_msg = format!(
@@ -1631,12 +1674,15 @@ impl DedexApp {
             return;
         }
         let extra = self.signer_extra_args();
+        let ps_dir = apktool_dir.replace('\'', "''");
+        let ps_stem = safe_stem.replace('\'', "''");
         let ps = format!(
-            "$apktool = Get-ChildItem 'dedex_tools\\apktool' -Recurse -Filter '*.jar' -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName; \
+            "if (-not (Get-Command java -ErrorAction SilentlyContinue)) {{ throw 'Java (JDK/JRE) not found on PATH. Install Java 11+ first.' }}; \
+             $apktool = Get-ChildItem 'dedex_tools\\apktool' -Recurse -Filter '*.jar' -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName; \
              if (-not $apktool) {{ throw 'Apktool not installed. Download it from Plugins -> Marketplace.' }}; \
              New-Item -ItemType Directory -Force -Path 'dedex_out\\rebuilt','dedex_out\\signed' | Out-Null; \
-             $unsigned = 'dedex_out\\rebuilt\\{safe_stem}-unsigned.apk'; \
-             & java -jar $apktool b '{apktool_dir}' -o $unsigned; \
+             $unsigned = 'dedex_out\\rebuilt\\{ps_stem}-unsigned.apk'; \
+             & java -jar $apktool b '{ps_dir}' -o $unsigned; \
              if ($LASTEXITCODE -ne 0) {{ throw ('Apktool rebuild failed with exit code ' + $LASTEXITCODE) }}; \
              $signer = Get-ChildItem 'dedex_tools\\uber-apk-signer' -Recurse -Filter '*.jar' -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName; \
              if ($signer) {{ & java -jar $signer -a $unsigned -o 'dedex_out\\signed'{extra} }} else {{ Write-Output ('Rebuilt unsigned APK (install Uber APK Signer to auto-sign): ' + $unsigned) }}"
@@ -1655,11 +1701,24 @@ impl DedexApp {
         } else {
             self.adb_path.trim().to_string()
         };
+        let p = self.path_input.trim().trim_matches('"').to_string();
+        let stem = Path::new(&p)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("");
+        let safe_stem = if stem.is_empty() {
+            String::new()
+        } else {
+            sanitize_c_identifier(stem).replace('\'', "''")
+        };
+        let ps_adb = adb.replace('\'', "''");
         let ps = format!(
-            "$apk = Get-ChildItem 'dedex_out\\signed' -Filter '*.apk' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1 -ExpandProperty FullName; \
+            "$apk = if ('{safe_stem}' -ne '') {{ Get-ChildItem 'dedex_out\\signed' -Filter '{safe_stem}*.apk' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1 -ExpandProperty FullName }}; \
+             if (-not $apk) {{ $apk = Get-ChildItem 'dedex_out\\signed' -Filter '*.apk' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1 -ExpandProperty FullName }}; \
              if (-not $apk) {{ throw 'No signed APK found in dedex_out\\signed\\.' }}; \
              Write-Output ('Installing ' + $apk); \
-             & '{adb}' install -r $apk"
+             & '{ps_adb}' install -r $apk"
         );
         self.spawn_bg_command(
             "Install Signed APK (ADB)",
@@ -1892,8 +1951,13 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
                 recompilable_java,
                 ..
             } => {
-                let name = decompiled.java_name.replace(['.', '$'], "_");
-                let out_file = out_dir.join(format!("{name}.java"));
+                let simple = decompiled
+                    .java_name
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or(&decompiled.java_name)
+                    .replace('$', "_");
+                let out_file = out_dir.join(format!("{simple}.java"));
                 match std::fs::write(&out_file, recompilable_java) {
                     Ok(()) => self.status_msg = format!("Exported {}", out_file.display()),
                     Err(e) => self.status_msg = format!("Export error: {e}"),
@@ -1914,9 +1978,26 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
                     }
                     return;
                 }
-                let ext = if *is_native_so { "c" } else { "txt" };
-                let stem = sanitize_c_identifier(&tab.short_name);
-                let out_file = out_dir.join(format!("{stem}.{ext}"));
+                let clean_name: String = tab
+                    .short_name
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                let out_file = if *is_native_so {
+                    let stem = sanitize_c_identifier(&tab.short_name);
+                    out_dir.join(format!("{stem}.c"))
+                } else if clean_name.contains('.') && !clean_name.starts_with('.') {
+                    out_dir.join(&clean_name)
+                } else {
+                    let stem = sanitize_c_identifier(&tab.short_name);
+                    out_dir.join(format!("{stem}.txt"))
+                };
                 match std::fs::write(&out_file, code) {
                     Ok(()) => self.status_msg = format!("Exported {}", out_file.display()),
                     Err(e) => self.status_msg = format!("Export error: {e}"),
@@ -2035,23 +2116,19 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
             return;
         }
         let budget = self.current_budget();
-        let parsed_dex: Vec<DexFile<'_>> = self
-            .loaded_dex_buffers
-            .iter()
-            .filter_map(|b| DexFile::parse(b).ok())
-            .collect();
-        let dex_refs: Vec<&DexFile<'_>> = parsed_dex.iter().collect();
-        self.billing_report =
-            analyze_billing_and_entitlements(self.manifest.as_ref(), &dex_refs, &budget);
-        self.show_right_panel = true;
-        self.right_minimized = false;
-        self.right_tab = RightTab::SecurityAudit;
-        self.status_msg = format!(
-            "Billing Audit: {} SDK(s), {} entitlement symbols, {} finding(s)",
-            self.billing_report.billing_sdks_detected.len(),
-            self.billing_report.entitlement_symbols.len(),
-            self.billing_report.security_findings.len()
-        );
+        let dex_buffers = Arc::clone(&self.loaded_dex_buffers);
+        let manifest = self.manifest.clone();
+        let billing_tx = self.billing_tx.clone();
+        self.status_progress = Some((0.35, "Running Billing & Entitlement Audit...".to_string()));
+        std::thread::spawn(move || {
+            let parsed_dex: Vec<DexFile<'_>> = dex_buffers
+                .iter()
+                .filter_map(|b| DexFile::parse(b).ok())
+                .collect();
+            let dex_refs: Vec<&DexFile<'_>> = parsed_dex.iter().collect();
+            let report = analyze_billing_and_entitlements(manifest.as_ref(), &dex_refs, &budget);
+            let _ = billing_tx.send(report);
+        });
     }
 
     fn export_security_report(&mut self) {
@@ -2188,6 +2265,18 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
                     self.left_minimized = true;
                     self.left_maximized = false;
                 }
+                if !self.loaded_dex_buffers.is_empty() || !self.loaded_so_buffers.is_empty() {
+                    ui.menu_button("⚙", |ui| {
+                        if ui
+                            .button("⚙ Decompile All")
+                            .on_hover_text("Decompile entire loaded APK/DEX/.so into dedex_out/")
+                            .clicked()
+                        {
+                            ui.close_menu();
+                            self.decompile_whole_loaded_package();
+                        }
+                    });
+                }
             });
         });
         ui.horizontal_wrapped(|ui| {
@@ -2197,14 +2286,6 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
                 LeftTab::Classes,
                 format!("🌳 Classes ({})", self.classes.len()),
             );
-            if (!self.loaded_dex_buffers.is_empty() || !self.loaded_so_buffers.is_empty())
-                && ui
-                    .small_button("⚙ Decompile All")
-                    .on_hover_text("Decompile entire loaded APK/DEX/.so into dedex_out/")
-                    .clicked()
-            {
-                self.decompile_whole_loaded_package();
-            }
         });
         ui.separator();
 
@@ -2400,7 +2481,7 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
                         &tab.content
                     {
                         ui.label(format!("Opened file: {archive_path}"));
-                        ui.small("Use '⚙ Decompile This File' in the editor to export C99/CMake or save.");
+                        ui.small("Use '⚙ Decompile' in the editor to export C99/CMake or save.");
                     }
                 }
             }
@@ -2685,7 +2766,53 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
                 }
             }
             RightTab::Reverification => {
-                if let Some(rev) = &self.last_reverify {
+                if let Some(ba) = &self.last_before_after {
+                    ui.strong(format!("Method: {}", ba.method_name));
+                    let v_color = if ba.status == VerificationStatus::Verified {
+                        egui::Color32::from_rgb(80, 200, 120)
+                    } else {
+                        egui::Color32::from_rgb(235, 185, 65)
+                    };
+                    ui.colored_label(v_color, &ba.verdict);
+                    ui.small(format!(
+                        "JDK javac/java available: {}",
+                        if ba.compiler_available { "Yes" } else { "No (DEX vs SSA only)" }
+                    ));
+                    ui.separator();
+                    egui::Grid::new("reverify_ba_grid")
+                        .striped(true)
+                        .show(ui, |ui| {
+                            ui.strong("Seed");
+                            ui.strong("Before (DEX)");
+                            ui.strong("After (SSA)");
+                            ui.strong("After (JVM)");
+                            ui.strong("Match");
+                            ui.end_row();
+                            for row in &ba.samples {
+                                ui.monospace(row.seed.to_string());
+                                ui.monospace(&row.before_dex);
+                                ui.monospace(&row.after_ssa);
+                                ui.monospace(row.after_jvm.as_deref().unwrap_or("—"));
+                                if row.matched {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(80, 200, 120),
+                                        "✓",
+                                    );
+                                } else {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(220, 80, 80),
+                                        "✗",
+                                    );
+                                }
+                                ui.end_row();
+                            }
+                        });
+                    if let Some(diag) = &ba.diagnostics {
+                        ui.separator();
+                        ui.small("Compiler / Harness Diagnostics:");
+                        ui.monospace(diag);
+                    }
+                } else if let Some(rev) = &self.last_reverify {
                     ui.strong(format!("Method: {}", rev.method_name));
                     ui.label(format!(
                         "Status: {:?} | Seeds Run: {}",
@@ -2693,7 +2820,7 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
                     ));
                     ui.label(format!("Divergences: {}", rev.divergences.len()));
                 } else {
-                    ui.label("Select a method and press F5 (or click Reverify) to run differential Bytecode vs SSA IR equivalence.");
+                    ui.label("Select a method and press F5 (or click Reverify) to run Before (DEX) vs After (SSA / JVM) equivalence.");
                 }
             }
         });
@@ -2784,6 +2911,22 @@ impl eframe::App for DedexApp {
                 self.active_center_tab = self.open_tabs.len().saturating_sub(1);
             }
         }
+        while let Ok(report) = self.billing_rx.try_recv() {
+            self.billing_report = report;
+            self.status_progress = None;
+            self.show_right_panel = true;
+            self.right_minimized = false;
+            self.right_tab = RightTab::SecurityAudit;
+            self.status_msg = format!(
+                "Billing Audit: {} SDK(s), {} entitlement symbols, {} finding(s)",
+                self.billing_report.billing_sdks_detected.len(),
+                self.billing_report.entitlement_symbols.len(),
+                self.billing_report.security_findings.len()
+            );
+        }
+        if self.console.poll_output() || self.console.pending > 0 {
+            ctx.request_repaint();
+        }
         while let Ok(msg) = self.prog_rx.try_recv() {
             match msg {
                 ProgressMsg::Update {
@@ -2819,6 +2962,23 @@ impl eframe::App for DedexApp {
                         self.console.log_to_console(&title, &output);
                         self.status_progress = None;
                         self.status_msg = output;
+                        if success {
+                            if let Some(dir) = self.active_decompile_out_dir.take() {
+                                if dir.is_dir() {
+                                    let mut files = Vec::new();
+                                    collect_dir_files(&dir, &mut files, 0);
+                                    if !files.is_empty() {
+                                        self.archive_files = files;
+                                        self.project_tree =
+                                            FileTreeNode::from_paths(&self.archive_files);
+                                        self.tree_epoch = self.tree_epoch.wrapping_add(1);
+                                        self.left_tab = LeftTab::ProjectExplorer;
+                                    }
+                                }
+                            }
+                        } else {
+                            self.active_decompile_out_dir = None;
+                        }
                     } else {
                         self.console.log_to_console(&title, &output);
                         if success {
@@ -3351,6 +3511,28 @@ impl eframe::App for DedexApp {
                         };
 
                     if let Some((pct, label, indeterminate)) = active_prog {
+                        let stop_btn =
+                            egui::Button::new(egui::RichText::new("⏹").color(egui::Color32::WHITE))
+                                .fill(egui::Color32::from_rgb(200, 48, 48))
+                                .small();
+                        if ui
+                            .add(stop_btn)
+                            .on_hover_text("Stop current operation")
+                            .clicked()
+                        {
+                            self.cancel_flag.store(true, Ordering::Relaxed);
+                            self.status_progress = None;
+                            self.pkg_loading = false;
+                            self.tab_loading = false;
+                            self.bg_pending = 0;
+                            for dl in self.tool_downloads.values_mut() {
+                                if dl.active {
+                                    dl.active = false;
+                                    dl.status = "Stopped by user".to_string();
+                                }
+                            }
+                            self.status_msg = "Operation stopped by user.".to_string();
+                        }
                         let bar_text = if indeterminate {
                             "Working...".to_string()
                         } else {
@@ -3667,7 +3849,7 @@ impl eframe::App for DedexApp {
                             ui.heading(&decompiled.java_name);
                             ui.separator();
                             if ui
-                                .button("⚙ Decompile This File")
+                                .button("⚙ Decompile")
                                 .on_hover_text("Re-decompile this class with current budget & write to dedex_out/single/")
                                 .clicked()
                             {
