@@ -482,6 +482,12 @@ fn cmd_learn(subcmd: &str, apply: bool, as_json: bool) -> ExitCode {
                 }
                 results.push(res);
             }
+            if apply {
+                let _ = std::fs::create_dir_all(".dedex");
+                if let Ok(rules_json) = serde_json::to_string_pretty(&rules) {
+                    let _ = std::fs::write(".dedex/promoted_rules.json", rules_json);
+                }
+            }
             if as_json {
                 if let Ok(j) = serde_json::to_string_pretty(&results) {
                     println!("{j}");

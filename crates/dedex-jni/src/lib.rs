@@ -183,21 +183,42 @@ pub fn resolve_jni_xrefs(
                     matched = short_fallback;
                 }
 
-                let method_in_onload_lib = has_jni_onload
-                    && libs.iter().any(|(_, elf)| {
-                        elf.jni_exports().iter().any(|s| s.name == "JNI_OnLoad")
-                            && elf
-                                .as_bytes()
-                                .windows(mref.name.len())
-                                .any(|w| w == mref.name.as_bytes())
-                    });
+                let dynamic_match = if matched.is_none() && has_jni_onload {
+                    libs.iter().find_map(|(lib_name, elf)| {
+                        let has_onload = elf.jni_exports().iter().any(|s| s.name == "JNI_OnLoad");
+                        if !has_onload {
+                            return None;
+                        }
+                        if let Some((sym_opt, fn_addr)) =
+                            find_register_natives_binding(elf, &mref.name, &dalvik_sig)
+                        {
+                            return Some(((*lib_name).to_string(), sym_opt, Some(fn_addr)));
+                        }
+                        let name_nul = format!("{}\0", mref.name);
+                        let sig_nul = format!("{dalvik_sig}\0");
+                        let raw = elf.as_bytes();
+                        let has_name = raw
+                            .windows(name_nul.len())
+                            .any(|w| w == name_nul.as_bytes());
+                        let has_sig = raw.windows(sig_nul.len()).any(|w| w == sig_nul.as_bytes());
+                        if has_name && has_sig {
+                            Some(((*lib_name).to_string(), None, None))
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    None
+                };
 
                 let (matched_lib, matched_symbol, matched_addr, binding_kind) = match matched {
                     Some((lib, sym, addr, kind)) => (Some(lib), Some(sym), Some(addr), kind),
-                    None if method_in_onload_lib => {
-                        (None, None, None, JniBindingKind::DynamicRegisterNatives)
-                    }
-                    None => (None, None, None, JniBindingKind::Unresolved),
+                    None => match dynamic_match {
+                        Some((lib, sym, addr)) => {
+                            (Some(lib), sym, addr, JniBindingKind::DynamicRegisterNatives)
+                        }
+                        None => (None, None, None, JniBindingKind::Unresolved),
+                    },
                 };
 
                 let c_sym = matched_symbol.as_deref().unwrap_or(&short_sym);
@@ -220,6 +241,65 @@ pub fn resolve_jni_xrefs(
     }
 
     xrefs
+}
+
+fn find_register_natives_binding(
+    elf: &ElfFile<'_>,
+    method_name: &str,
+    dalvik_sig: &str,
+) -> Option<(Option<String>, u64)> {
+    let raw = elf.as_bytes();
+    let ptr_size = if elf.is_64 { 8 } else { 4 };
+    let stride = ptr_size * 3;
+    let read_ptr = |slice: &[u8], off: usize| -> Option<u64> {
+        if elf.is_64 {
+            slice
+                .get(off..off + 8)
+                .and_then(|b| b.try_into().ok())
+                .map(u64::from_le_bytes)
+        } else {
+            slice
+                .get(off..off + 4)
+                .and_then(|b| b.try_into().ok())
+                .map(|b| u32::from_le_bytes(b) as u64)
+        }
+    };
+    let read_cstr = |vaddr: u64| -> Option<&str> {
+        let off = elf.vaddr_to_offset(vaddr)?;
+        let tail = raw.get(off..)?;
+        let end = tail.iter().position(|&b| b == 0)?;
+        std::str::from_utf8(&tail[..end]).ok()
+    };
+
+    for sec_name in [".data.rel.ro", ".data", ".rodata"] {
+        let Some(sec) = elf.section_bytes(sec_name) else {
+            continue;
+        };
+        let mut off = 0usize;
+        while off + stride <= sec.len() {
+            if let (Some(name_ptr), Some(sig_ptr), Some(fn_ptr)) = (
+                read_ptr(sec, off),
+                read_ptr(sec, off + ptr_size),
+                read_ptr(sec, off + ptr_size * 2),
+            ) {
+                if name_ptr != 0
+                    && sig_ptr != 0
+                    && fn_ptr != 0
+                    && read_cstr(name_ptr) == Some(method_name)
+                    && read_cstr(sig_ptr) == Some(dalvik_sig)
+                {
+                    let sym_name = elf
+                        .dynamic_symbols
+                        .iter()
+                        .find(|s| s.is_defined && s.addr == fn_ptr)
+                        .map(|s| s.name.clone());
+                    return Some((sym_name, fn_ptr));
+                }
+            }
+            off += ptr_size;
+        }
+    }
+    None
 }
 
 #[cfg(test)]

@@ -37,14 +37,16 @@ pub fn inspect_hybrid_apk(zip: &LenientZip<'_>, budget: &BudgetConfig) -> Hybrid
                     report.flutter = inspect_flutter_libapp(&elf);
                 }
             }
-        } else if (entry.name.ends_with("index.android.bundle") || entry.name.ends_with(".hbc"))
-            && report.hermes.is_none()
-        {
-            if let Ok(buf) = zip.read_entry(entry, budget) {
-                if let Ok(hbc) = parse_hermes_header(&buf) {
-                    report.hermes = Some(hbc);
+        } else if entry.name.ends_with("index.android.bundle") || entry.name.ends_with(".hbc") {
+            if report.hermes.is_none() {
+                if let Ok(buf) = zip.read_entry(entry, budget) {
+                    if let Ok(hbc) = parse_hermes_header(&buf) {
+                        report.hermes = Some(hbc);
+                        continue;
+                    }
                 }
             }
+            report.webview_assets.push(entry.name.clone());
         } else if entry.name.ends_with("global-metadata.dat") && report.il2cpp.is_none() {
             if let Ok(buf) = zip.read_entry(entry, budget) {
                 if let Ok(meta) = parse_il2cpp_metadata(&buf) {
