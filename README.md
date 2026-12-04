@@ -34,7 +34,7 @@
 </p>
 
 <p align="center">
-  <img src="images/DeDex_Android_Reverse_Engineering_01.png" alt="DeDex Android Reverse Engineering" width="760" />
+  <img src="images/DeDex Android Decompiler Banner.png" alt="DeDex Android Reverse Engineering" width="760" />
 </p>
 
 ## Overview
