@@ -14,7 +14,9 @@
 - **Dalvik Step Debugger & Live ADB/JDWP (`dedex-verify`, `dedex-ui`):**
   - Added `DebugStep` and `DalvikMicroEmulator::execute_with_dex_trace` in `dedex-verify` plus the **🐞 Debug** tab with **Start (`F6`)**, **Step (`F10`)**, **Step Back**, **Continue**, **Stop**, hex/click breakpoints, live `v0..vN` register inspector, and **ADB JDWP** (`adb jdwp`, `adb forward`, `am start -D`).
 - **Library Import Verification, Gradle + Maven & One-Click Rebuild (`dedex-ui`):**
-  - Added `verify_decompiled_classpath` (`classpath_report.json`), automatic `dependencies` in `app/build.gradle`, **Maven `pom.xml`** generation + `mvn package` build support, saving edited `.java` classes directly into the project tree, and **🔨 Import & Rebuild** (`35/35` unit tests passing, `0` clippy warnings).
+  - Added `verify_decompiled_classpath` (`classpath_report.json`), automatic `dependencies` in `app/build.gradle`, **Maven `pom.xml`** generation + `mvn package` build support, saving edited `.java` classes directly into the project tree, and **🔨 Import & Rebuild**.
+- **MCP Quality & Licensing Compliance (`dedex-mcp`, `LICENSE`):**
+  - Added explicit `annotations` (`readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: false`) to all 9 MCP tools in `tools/list`, added root `LICENSE` (`Apache-2.0 OR MIT`), and added per-tool MCP & UI regression tests (`39/39` unit tests passing, `0` clippy warnings).
 
 ## v0.1.1 (Human-Readable Decompilation, Before/After Verification & IDE Polish)
 
