@@ -20,6 +20,7 @@ eframe = "0.29"
 image = { version = "0.25", default-features = false, features = ["png"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
+regex = "1"
 
 [lints]
 workspace = true
