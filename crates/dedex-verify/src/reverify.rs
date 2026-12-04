@@ -74,6 +74,13 @@ impl Default for SsaInterpreter {
     }
 }
 
+#[derive(Debug, Default)]
+struct SsaHeap {
+    arrays: Vec<Vec<EmuValue>>,
+    objects: Vec<HashMap<String, EmuValue>>,
+    statics: HashMap<String, EmuValue>,
+}
+
 impl SsaInterpreter {
     /// Executes an `SsaMethod` with initial SSA variable bindings.
     pub fn execute(
@@ -88,6 +95,7 @@ impl SsaInterpreter {
         for (id, val) in initial_vars {
             env.insert(*id, val.clone());
         }
+        let mut heap = SsaHeap::default();
 
         let mut block_idx = 0usize;
         let mut prev_block_idx: Option<usize> = None;
@@ -106,7 +114,7 @@ impl SsaInterpreter {
 
                 match &stmt.kind {
                     SsaStmtKind::Assign { dst, rhs } => {
-                        let Some(val) = eval_rhs(&env, *dst, rhs, prev_block_idx) else {
+                        let Some(val) = eval_rhs(&env, &mut heap, *dst, rhs, prev_block_idx) else {
                             return Ok((None, true));
                         };
                         env.insert(*dst, val);
@@ -150,11 +158,51 @@ impl SsaInterpreter {
                         jumped = true;
                         break;
                     }
+                    SsaStmtKind::FieldPut {
+                        obj,
+                        owner,
+                        name,
+                        val,
+                        ..
+                    } => {
+                        let key = format!("{owner}::{name}");
+                        let v = env.get(val).cloned().unwrap_or(EmuValue::Int(0));
+                        if let Some(o) = obj {
+                            if let Some(EmuValue::Obj(id)) = env.get(o).cloned() {
+                                if let Some(m) = heap.objects.get_mut(id) {
+                                    m.insert(key, v);
+                                }
+                            }
+                        } else {
+                            heap.statics.insert(key, v);
+                        }
+                    }
+                    SsaStmtKind::ArrayPut { arr, idx, val } => {
+                        let i = as_int(env.get(idx)).max(0) as usize;
+                        let v = env.get(val).cloned().unwrap_or(EmuValue::Int(0));
+                        if let Some(EmuValue::Arr(id)) = env.get(arr).cloned() {
+                            if let Some(a) = heap.arrays.get_mut(id) {
+                                if i < a.len() {
+                                    a[i] = v;
+                                }
+                            }
+                        }
+                    }
+                    SsaStmtKind::Switch { expr, cases, .. } => {
+                        let key = as_int(env.get(expr)) as i32;
+                        prev_block_idx = Some(block_idx);
+                        if let Some((_, target_b)) = cases.iter().find(|(k, _)| *k == key) {
+                            block_idx = *target_b;
+                        } else if let Some(&def) = block.succs.first() {
+                            block_idx = def;
+                        } else {
+                            break;
+                        }
+                        jumped = true;
+                        break;
+                    }
                     SsaStmtKind::InvokeVoid { .. }
                     | SsaStmtKind::InvokeCustomVoid { .. }
-                    | SsaStmtKind::FieldPut { .. }
-                    | SsaStmtKind::ArrayPut { .. }
-                    | SsaStmtKind::Switch { .. }
                     | SsaStmtKind::Throw(_) => return Ok((None, true)),
                     SsaStmtKind::Monitor { .. } | SsaStmtKind::RawComment(_) => {}
                 }
@@ -358,6 +406,8 @@ fn format_emu_opt(v: &Option<EmuValue>) -> String {
     match v {
         Some(EmuValue::Int(i)) => i.to_string(),
         Some(EmuValue::Str(s)) => format!("\"{s}\""),
+        Some(EmuValue::Obj(id)) => format!("Obj#{id}"),
+        Some(EmuValue::Arr(id)) => format!("Arr#{id}"),
         Some(EmuValue::Null) => "null".to_string(),
         None => "void".to_string(),
     }
@@ -492,6 +542,7 @@ pub fn check_javac_recompilable(
 
 fn eval_rhs(
     env: &HashMap<SsaId, EmuValue>,
+    heap: &mut SsaHeap,
     dst: SsaId,
     rhs: &SsaRhs,
     prev_block: Option<usize>,
@@ -500,6 +551,69 @@ fn eval_rhs(
         SsaRhs::Var(id) => Some(env.get(id).cloned().unwrap_or(EmuValue::Int(0))),
         SsaRhs::IntConst(v, _) => Some(EmuValue::Int(*v)),
         SsaRhs::StrConst(s) => Some(EmuValue::Str(s.clone())),
+        SsaRhs::NewInstance(_) => {
+            if heap.objects.len() >= 1024 {
+                return None;
+            }
+            let id = heap.objects.len();
+            heap.objects.push(HashMap::new());
+            Some(EmuValue::Obj(id))
+        }
+        SsaRhs::NewArray { len, .. } => {
+            if heap.arrays.len() >= 1024 {
+                return None;
+            }
+            let n = (as_int(env.get(len)).max(0) as usize).min(4096);
+            let id = heap.arrays.len();
+            heap.arrays.push(vec![EmuValue::Int(0); n]);
+            Some(EmuValue::Arr(id))
+        }
+        SsaRhs::ArrayLength(arr) => {
+            let len = match env.get(arr) {
+                Some(EmuValue::Arr(id)) => heap.arrays.get(*id).map_or(0, |a| a.len() as i64),
+                _ => 0,
+            };
+            Some(EmuValue::Int(len))
+        }
+        SsaRhs::ArrayGet { arr, idx } => {
+            let i = as_int(env.get(idx)).max(0) as usize;
+            let val = match env.get(arr) {
+                Some(EmuValue::Arr(id)) => heap
+                    .arrays
+                    .get(*id)
+                    .and_then(|a| a.get(i))
+                    .cloned()
+                    .unwrap_or(EmuValue::Int(0)),
+                _ => EmuValue::Int(0),
+            };
+            Some(val)
+        }
+        SsaRhs::FieldGet {
+            obj, owner, name, ..
+        } => {
+            let key = format!("{owner}::{name}");
+            let val = match obj {
+                Some(o) => match env.get(o) {
+                    Some(EmuValue::Obj(id)) => heap
+                        .objects
+                        .get(*id)
+                        .and_then(|m| m.get(&key))
+                        .cloned()
+                        .unwrap_or(EmuValue::Int(0)),
+                    _ => EmuValue::Int(0),
+                },
+                None => heap.statics.get(&key).cloned().unwrap_or(EmuValue::Int(0)),
+            };
+            Some(val)
+        }
+        SsaRhs::CheckCast { val, .. } => Some(env.get(val).cloned().unwrap_or(EmuValue::Null)),
+        SsaRhs::InstanceOf { val, .. } => {
+            let is_obj = matches!(
+                env.get(val),
+                Some(EmuValue::Obj(_) | EmuValue::Arr(_) | EmuValue::Str(_))
+            );
+            Some(EmuValue::Int(i64::from(is_obj)))
+        }
         SsaRhs::Binary { op, lhs, rhs } => {
             let l = as_int(env.get(lhs));
             let r = as_int(env.get(rhs));

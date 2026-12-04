@@ -34,8 +34,8 @@ pub fn emit_java_from_ssa_with_tries(
     let use_types = matches!(tier, Tier::Tier1Structured | Tier::Tier2LinearizedGoto);
     let mut declared = HashSet::new();
 
+    let ctx = VarContext::build(signature_header, ssa, types);
     if matches!(tier, Tier::Tier1Structured) {
-        let ctx = VarContext::build(ssa, types);
         let region = structure_ssa_regions(ssa, tries);
         emit_region(
             &mut out,
@@ -61,10 +61,16 @@ pub fn emit_java_from_ssa_with_tries(
                     tier,
                     1,
                     &mut declared,
-                    None,
+                    Some(&ctx),
                 );
             }
         }
+    }
+
+    let is_void = signature_header.starts_with("void ") || signature_header.contains(" void ");
+    if is_void && out.ends_with("    return;\n") {
+        let new_len = out.len() - "    return;\n".len();
+        out.truncate(new_len);
     }
 
     out.push_str("}\n");
@@ -78,8 +84,25 @@ struct VarContext {
     ctor_merged: HashMap<SsaId, SsaId>,
 }
 
+fn parse_sig_param_names(signature_header: &str) -> Vec<String> {
+    let Some(open) = signature_header.find('(') else {
+        return Vec::new();
+    };
+    let Some(close) = signature_header.rfind(')') else {
+        return Vec::new();
+    };
+    if close <= open + 1 {
+        return Vec::new();
+    }
+    signature_header[open + 1..close]
+        .split(',')
+        .filter_map(|part| part.split_whitespace().last().map(str::to_string))
+        .collect()
+}
+
 impl VarContext {
-    fn build(ssa: &SsaMethod, types: &HashMap<SsaId, String>) -> Self {
+    fn build(signature_header: &str, ssa: &SsaMethod, types: &HashMap<SsaId, String>) -> Self {
+        let sig_params = parse_sig_param_names(signature_header);
         let mut names = HashMap::new();
         let mut skip_assign = HashSet::new();
         let mut alias: HashMap<SsaId, SsaId> = HashMap::new();
@@ -95,7 +118,17 @@ impl VarContext {
                         defs.insert(*dst, rhs);
                         match rhs {
                             SsaRhs::Param { name, .. } => {
-                                names.insert(*dst, name.clone());
+                                let mapped = if let Some(idx_str) = name.strip_prefix('p') {
+                                    idx_str
+                                        .parse::<usize>()
+                                        .ok()
+                                        .and_then(|idx| sig_params.get(idx))
+                                        .cloned()
+                                        .unwrap_or_else(|| name.clone())
+                                } else {
+                                    name.clone()
+                                };
+                                names.insert(*dst, mapped);
                                 skip_assign.insert(*dst);
                             }
                             SsaRhs::Var(src) => {
@@ -220,7 +253,7 @@ impl VarContext {
         let mut used_names: HashSet<String> = names.values().cloned().collect();
         for block in &ssa.blocks {
             for stmt in &block.stmts {
-                if let SsaStmtKind::Assign { dst, .. } = &stmt.kind {
+                if let SsaStmtKind::Assign { dst, rhs } = &stmt.kind {
                     let root = resolve_alias(*dst);
                     if names.contains_key(&root) || skip_assign.contains(&root) {
                         if let Some(n) = names.get(&root).cloned() {
@@ -228,11 +261,8 @@ impl VarContext {
                         }
                         continue;
                     }
-                    let base = types
-                        .get(&root)
-                        .map(|d| suggest_var_name(d))
-                        .unwrap_or("val");
-                    let candidate = unique_var_name(base, &mut used_names);
+                    let base = suggest_var_name(types.get(&root).map(String::as_str), Some(rhs));
+                    let candidate = unique_var_name(&base, &mut used_names);
                     names.insert(root, candidate.clone());
                     names.insert(*dst, candidate);
                 }
@@ -307,34 +337,93 @@ fn rhs_uses(rhs: &SsaRhs) -> Vec<SsaId> {
     }
 }
 
-fn suggest_var_name(desc: &str) -> &'static str {
+fn suggest_var_name(desc_opt: Option<&str>, rhs_opt: Option<&SsaRhs>) -> String {
+    if let Some(rhs) = rhs_opt {
+        match rhs {
+            SsaRhs::Invoke { name, .. } => {
+                if let Some(rest) = name.strip_prefix("get").filter(|r| !r.is_empty()) {
+                    return to_safe_camel(rest);
+                }
+                if let Some(rest) = name.strip_prefix("is").filter(|r| !r.is_empty()) {
+                    return to_safe_camel(rest);
+                }
+                if name == "findViewById" {
+                    return "view".to_string();
+                }
+            }
+            SsaRhs::FieldGet { name, .. } => {
+                let trimmed = name
+                    .strip_prefix("m")
+                    .filter(|r| r.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
+                    .unwrap_or(name);
+                if !trimmed.is_empty() && !trimmed.contains('$') {
+                    return to_safe_camel(trimmed);
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(desc) = desc_opt else {
+        return "value".to_string();
+    };
     if desc.starts_with('[') {
         return match desc {
-            "[B" => "bytes",
-            "[C" => "chars",
-            "[I" => "ints",
-            "[Ljava/lang/String;" => "strs",
-            _ => "arr",
+            "[B" => "bytes".to_string(),
+            "[C" => "chars".to_string(),
+            "[I" => "ints".to_string(),
+            "[Ljava/lang/String;" => "strings".to_string(),
+            _ => "items".to_string(),
         };
     }
     match desc {
-        "I" => "num",
-        "J" => "longVal",
-        "F" => "fVal",
-        "D" => "dVal",
-        "Z" => "flag",
-        "B" => "b",
-        "C" => "ch",
-        "S" => "sVal",
-        "Ljava/lang/String;" => "str",
-        "Ljava/lang/StringBuilder;" => "sb",
-        "Landroid/content/Context;" => "context",
-        "Landroid/content/Intent;" => "intent",
-        "Landroid/os/Bundle;" => "bundle",
-        "Landroid/view/View;" => "view",
-        "Ljava/util/List;" | "Ljava/util/ArrayList;" => "list",
-        "Ljava/util/Map;" | "Ljava/util/HashMap;" => "map",
-        _ => "obj",
+        "I" => "count".to_string(),
+        "J" => "timestamp".to_string(),
+        "F" => "floatVal".to_string(),
+        "D" => "doubleVal".to_string(),
+        "Z" => "enabled".to_string(),
+        "B" => "byteVal".to_string(),
+        "C" => "ch".to_string(),
+        "S" => "shortVal".to_string(),
+        "Ljava/lang/String;" => "text".to_string(),
+        "Ljava/lang/StringBuilder;" => "sb".to_string(),
+        "Landroid/content/Context;" => "context".to_string(),
+        "Landroid/content/Intent;" => "intent".to_string(),
+        "Landroid/os/Bundle;" => "bundle".to_string(),
+        "Landroid/view/View;" => "view".to_string(),
+        "Ljava/util/List;" | "Ljava/util/ArrayList;" => "list".to_string(),
+        "Ljava/util/Map;" | "Ljava/util/HashMap;" => "map".to_string(),
+        _ => {
+            let simple = desc
+                .trim_start_matches('L')
+                .trim_end_matches(';')
+                .rsplit('/')
+                .next()
+                .unwrap_or("obj");
+            let clean = simple.rsplit('$').next().unwrap_or(simple);
+            to_safe_camel(clean)
+        }
+    }
+}
+
+fn to_safe_camel(s: &str) -> String {
+    let clean: String = s
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    let mut chars = clean.chars();
+    let Some(first) = chars.next() else {
+        return "value".to_string();
+    };
+    if !first.is_ascii_alphabetic() {
+        return "value".to_string();
+    }
+    let camel = format!("{}{}", first.to_ascii_lowercase(), chars.as_str());
+    match camel.as_str() {
+        "class" | "return" | "int" | "long" | "boolean" | "float" | "double" | "byte" | "char"
+        | "short" | "void" | "default" | "switch" | "case" | "package" | "import" | "null"
+        | "true" | "false" | "this" | "super" | "new" | "try" | "catch" | "throw" | "if"
+        | "else" | "while" | "do" | "for" | "break" | "continue" => format!("{camel}Val"),
+        _ => camel,
     }
 }
 
@@ -512,10 +601,26 @@ fn emit_stmt(
             } else {
                 String::new()
             };
-            out.push_str(&format!(
-                "{pad}{ty_prefix}{var_name} = {};\n",
-                format_rhs_ctx(rhs, ctx, 0)
-            ));
+            let rhs_str = match rhs {
+                SsaRhs::IntConst(0, false)
+                    if types
+                        .get(dst)
+                        .is_some_and(|t| t.starts_with('L') || t.starts_with('[')) =>
+                {
+                    "null".to_string()
+                }
+                SsaRhs::IntConst(v, false)
+                    if types.get(dst).is_some_and(|t| t == "Z") && (*v == 0 || *v == 1) =>
+                {
+                    if *v == 1 {
+                        "true".to_string()
+                    } else {
+                        "false".to_string()
+                    }
+                }
+                _ => format_rhs_ctx(rhs, ctx, 0),
+            };
+            out.push_str(&format!("{pad}{ty_prefix}{var_name} = {rhs_str};\n"));
         }
         SsaStmtKind::InvokeVoid {
             kind,
@@ -534,6 +639,14 @@ fn emit_stmt(
             if *kind == InvokeKind::Direct && name == "<init>" {
                 if let Some(&recv) = args.first() {
                     let recv_name = vname(recv);
+                    if recv_name == "this" {
+                        if owner == "Ljava/lang/Object;" && args.len() == 1 {
+                            return;
+                        }
+                        let rest = if args.len() > 1 { &args[1..] } else { &[] };
+                        out.push_str(&format!("{pad}super({});\n", format_args(rest, ctx)));
+                        return;
+                    }
                     let ty_prefix = if use_types
                         && ctx.is_some_and(|c| c.ctor_merged.contains_key(&recv))
                         && declared.insert(recv)

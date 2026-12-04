@@ -1,5 +1,9 @@
 # Product Requirements Document (PRD): DeDex
 
+<p align="center">
+  <img src="../images/DeDex_Android_Reverse_Engineering_01.png" alt="DeDex Android Reverse Engineering" width="720" />
+</p>
+
 ## 1. Executive Summary
 **DeDex** is a pure-Rust Android decompiler and static/emulated analysis engine built as an independent project to be later integrated into **RAA**. It combines:
 - **Zero-JVM pure-Rust parsing & IDE** (`memmap2`, lenient ZIP/APK/AAB/APEX, AXML/ARSC, DEX/CDEX/VDEX/OAT, `egui` desktop UI).

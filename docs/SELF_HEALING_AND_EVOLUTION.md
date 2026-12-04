@@ -1,5 +1,9 @@
 # Self-Healing & Self-Evolving Engine Specification
 
+<p align="center">
+  <img src="../images/DeDex%20Evidence-Backed%20Android%20Decompiler.png" alt="DeDex Evidence-Backed Self-Healing Engine" width="720" />
+</p>
+
 ## 1. Never-Fail Architecture: 5-Tier Per-Method Cascade
 DeDex isolates every method/function inside a panic-safe, resource-bounded worker (`std::panic::catch_unwind` + instruction/step budget). If a higher tier fails, times out, or produces invalid syntax, DeDex automatically cascades down without crashing the process or dropping the method:
 

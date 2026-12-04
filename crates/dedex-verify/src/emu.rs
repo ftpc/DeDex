@@ -12,7 +12,16 @@ use serde::{Deserialize, Serialize};
 pub enum EmuValue {
     Int(i64),
     Str(String),
+    Obj(usize),
+    Arr(usize),
     Null,
+}
+
+#[derive(Debug, Default)]
+struct SandboxHeap {
+    arrays: Vec<Vec<EmuValue>>,
+    objects: Vec<HashMap<String, EmuValue>>,
+    statics: HashMap<String, EmuValue>,
 }
 
 /// Execution result from the sandboxed micro-emulator.
@@ -72,6 +81,7 @@ impl DalvikMicroEmulator {
         let mut pc_idx: usize = 0;
         let mut steps: usize = 0;
         let mut unfolded_strings = Vec::new();
+        let mut heap = SandboxHeap::default();
 
         while pc_idx < insns.len() {
             if steps >= self.max_steps {
@@ -169,6 +179,126 @@ impl DalvikMicroEmulator {
                     regs.insert(*dst, EmuValue::Int(res));
                     pc_idx += 1;
                 }
+                InsnKind::NewInstance { dst, .. } => {
+                    if heap.objects.len() >= 1024 {
+                        return Ok(EmuOutcome {
+                            return_value: None,
+                            steps_executed: steps,
+                            unfolded_strings,
+                            hit_unsupported: true,
+                        });
+                    }
+                    let id = heap.objects.len();
+                    heap.objects.push(HashMap::new());
+                    regs.insert(*dst, EmuValue::Obj(id));
+                    pc_idx += 1;
+                }
+                InsnKind::NewArray { dst, len, .. } => {
+                    let n = (as_int(regs.get(len)).max(0) as usize).min(4096);
+                    if heap.arrays.len() >= 1024 {
+                        return Ok(EmuOutcome {
+                            return_value: None,
+                            steps_executed: steps,
+                            unfolded_strings,
+                            hit_unsupported: true,
+                        });
+                    }
+                    let id = heap.arrays.len();
+                    heap.arrays.push(vec![EmuValue::Int(0); n]);
+                    regs.insert(*dst, EmuValue::Arr(id));
+                    pc_idx += 1;
+                }
+                InsnKind::ArrayLength { dst, arr } => {
+                    let len = match regs.get(arr) {
+                        Some(EmuValue::Arr(id)) => {
+                            heap.arrays.get(*id).map_or(0, |a| a.len() as i64)
+                        }
+                        _ => 0,
+                    };
+                    regs.insert(*dst, EmuValue::Int(len));
+                    pc_idx += 1;
+                }
+                InsnKind::ArrayGet { dst, arr, idx } => {
+                    let i = as_int(regs.get(idx)).max(0) as usize;
+                    let val = match regs.get(arr) {
+                        Some(EmuValue::Arr(id)) => heap
+                            .arrays
+                            .get(*id)
+                            .and_then(|a| a.get(i))
+                            .cloned()
+                            .unwrap_or(EmuValue::Int(0)),
+                        _ => EmuValue::Int(0),
+                    };
+                    regs.insert(*dst, val);
+                    pc_idx += 1;
+                }
+                InsnKind::ArrayPut { src, arr, idx } => {
+                    let i = as_int(regs.get(idx)).max(0) as usize;
+                    let v = regs.get(src).cloned().unwrap_or(EmuValue::Int(0));
+                    if let Some(EmuValue::Arr(id)) = regs.get(arr).cloned() {
+                        if let Some(a) = heap.arrays.get_mut(id) {
+                            if i < a.len() {
+                                a[i] = v;
+                            }
+                        }
+                    }
+                    pc_idx += 1;
+                }
+                InsnKind::InstanceGet {
+                    dst,
+                    obj,
+                    field_idx,
+                } => {
+                    let key = field_key(dex, *field_idx);
+                    let val = match regs.get(obj) {
+                        Some(EmuValue::Obj(id)) => heap
+                            .objects
+                            .get(*id)
+                            .and_then(|m| m.get(&key))
+                            .cloned()
+                            .unwrap_or(EmuValue::Int(0)),
+                        _ => EmuValue::Int(0),
+                    };
+                    regs.insert(*dst, val);
+                    pc_idx += 1;
+                }
+                InsnKind::InstancePut {
+                    src,
+                    obj,
+                    field_idx,
+                } => {
+                    let key = field_key(dex, *field_idx);
+                    let v = regs.get(src).cloned().unwrap_or(EmuValue::Int(0));
+                    if let Some(EmuValue::Obj(id)) = regs.get(obj).cloned() {
+                        if let Some(m) = heap.objects.get_mut(id) {
+                            m.insert(key, v);
+                        }
+                    }
+                    pc_idx += 1;
+                }
+                InsnKind::StaticGet { dst, field_idx } => {
+                    let key = field_key(dex, *field_idx);
+                    let val = heap.statics.get(&key).cloned().unwrap_or(EmuValue::Int(0));
+                    regs.insert(*dst, val);
+                    pc_idx += 1;
+                }
+                InsnKind::StaticPut { src, field_idx } => {
+                    let key = field_key(dex, *field_idx);
+                    let v = regs.get(src).cloned().unwrap_or(EmuValue::Int(0));
+                    heap.statics.insert(key, v);
+                    pc_idx += 1;
+                }
+                InsnKind::CheckCast { .. } | InsnKind::Monitor { .. } => {
+                    pc_idx += 1;
+                }
+                InsnKind::InstanceOf { dst, obj, .. } => {
+                    let is_obj = matches!(
+                        regs.get(obj),
+                        Some(EmuValue::Obj(_) | EmuValue::Arr(_) | EmuValue::Str(_))
+                    );
+                    regs.insert(*dst, EmuValue::Int(i64::from(is_obj)));
+                    pc_idx += 1;
+                }
                 InsnKind::ReturnVoid => {
                     return Ok(EmuOutcome {
                         return_value: None,
@@ -204,6 +334,12 @@ impl DalvikMicroEmulator {
             hit_unsupported: false,
         })
     }
+}
+
+fn field_key(dex: Option<&DexFile<'_>>, field_idx: u32) -> String {
+    dex.and_then(|d| d.field_ref(field_idx).ok())
+        .map(|f| format!("{}::{}", f.class_desc, f.name))
+        .unwrap_or_else(|| format!("field#{field_idx}"))
 }
 
 fn as_int(val: Option<&EmuValue>) -> i64 {

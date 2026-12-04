@@ -1,4 +1,8 @@
-# DeDex — Pure-Rust, Zero-Config, Self-Healing Android Decompiler
+<h1><img src="../images/icon.png" alt="DeDex Icon" height="32" align="absmiddle" /> DeDex — Pure-Rust, Zero-Config, Self-Healing Android Decompiler</h1>
+
+<p align="center">
+  <img src="../images/DeDex%20Android%20Decompiler%20Banner.png" alt="DeDex Android Decompiler Banner" width="740" />
+</p>
 
 **DeDex** is a standalone, pure-Rust Android reverse-engineering and decompilation engine designed to run **without a JVM, Android SDK, Ghidra, or Apktool**, while offering **CLI**, **MCP Server**, **Autonomous Agent**, **Standalone Desktop UI**, and **Plugin** capabilities (both hosting plugins and integrating cleanly as a plugin inside **RAA**).
 

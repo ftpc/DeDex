@@ -190,6 +190,8 @@ fn lift_symbol_internal(
         match elf.abi {
             AndroidAbi::Arm64V8a => {
                 let insn_count = (code_slice.len() / 4).min(budget.max_instructions);
+                let mut decoded_arm64 = Vec::with_capacity(insn_count);
+                let mut branch_targets = std::collections::HashSet::new();
                 for i in 0..insn_count {
                     let word = u32::from_le_bytes([
                         code_slice[i * 4],
@@ -203,6 +205,15 @@ fn lift_symbol_internal(
                     } else {
                         lift_aarch64_word(pc, word)
                     };
+                    if let NirOp::Branch { target, .. } = &op {
+                        branch_targets.insert(*target);
+                    }
+                    decoded_arm64.push((pc, op));
+                }
+                for (pc, op) in decoded_arm64 {
+                    if branch_targets.contains(&pc) && !matches!(op, NirOp::Ret) {
+                        c_body.push_str(&format!("  loc_{pc:x}:\n"));
+                    }
                     match &op {
                         NirOp::Ret => {
                             c_body.push_str(&format!("  loc_{pc:x}:\n    return x0;\n"));

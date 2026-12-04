@@ -87,7 +87,7 @@ pub fn decompile_method(
                                 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
                         })
                         .cloned()
-                        .unwrap_or_else(|| format!("p{i}"));
+                        .unwrap_or_else(|| meaningful_param_name(short_ty, i));
                     format!("{short_ty} {pname}")
                 })
                 .collect::<Vec<_>>()
@@ -240,5 +240,45 @@ pub fn decompile_class(
         descriptor: outline.descriptor.clone(),
         java_name,
         methods,
+    }
+}
+
+fn meaningful_param_name(short_ty: &str, idx: usize) -> String {
+    let base = match short_ty {
+        "Context" => "context",
+        "Intent" => "intent",
+        "Bundle" => "savedInstanceState",
+        "View" => "view",
+        "String" => "text",
+        "CharSequence" => "text",
+        "Throwable" | "Exception" => "error",
+        "boolean" => "enabled",
+        "byte[]" => "data",
+        "int" => "value",
+        "long" => "id",
+        "float" | "double" => "amount",
+        _ => {
+            let clean = short_ty.trim_end_matches("[]");
+            let tail = clean.rsplit('$').next().unwrap_or(clean);
+            if tail.is_empty() || tail.chars().next().is_none_or(|c| !c.is_ascii_alphabetic()) {
+                "arg"
+            } else {
+                let mut chars = tail.chars();
+                if let Some(first) = chars.next() {
+                    let camel = format!("{}{}", first.to_ascii_lowercase(), chars.as_str());
+                    return if idx == 0 {
+                        camel
+                    } else {
+                        format!("{camel}{idx}")
+                    };
+                }
+                "arg"
+            }
+        }
+    };
+    if idx == 0 {
+        base.to_string()
+    } else {
+        format!("{base}{idx}")
     }
 }

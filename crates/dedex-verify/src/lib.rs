@@ -89,4 +89,39 @@ mod tests {
         assert_eq!(ba.samples[0].before_dex, "7");
         assert_eq!(ba.samples[0].after_ssa, "7");
     }
+
+    #[test]
+    fn test_sandbox_heap_array_equivalence() {
+        // const/4 v1, 3; new-array v0, v1, [I; const/4 v2, 1; const/4 v3, 42;
+        // aput v3, v0, v2; aget v4, v0, v2; return v4
+        let words = [
+            0x3112u16, // const/4 v1, 3
+            0x0123u16, 0x0000u16, // new-array v0, v1, type#0
+            0x1212u16, // const/4 v2, 1
+            0x0313u16, 0x002au16, // const/16 v3, 42
+            0x004bu16,
+            0x0200u16, // aput v3(high=3? wait: aa=03, bb=00, cc=02 -> 0x034b, 0x0200)
+        ];
+        let _ = words;
+        let words = [
+            0x3112u16, // const/4 v1, 3
+            0x0123u16, 0x0000u16, // new-array v0, v1, type#0
+            0x1212u16, // const/4 v2, 1
+            0x0313u16, 0x002au16, // const/16 v3, 42
+            0x034bu16, 0x0200u16, // aput v3, v0, v2
+            0x0444u16, 0x0200u16, // aget v4, v0, v2
+            0x040fu16, // return v4
+        ];
+        let insns = decode_instructions(&words, 100);
+        let cfg = ControlFlowGraph::build(&insns, &[], &BudgetConfig::default()).expect("cfg");
+        let mut min_dex = vec![0u8; 112];
+        min_dex[0..8].copy_from_slice(b"dex\n039\0");
+        min_dex[32..36].copy_from_slice(&112u32.to_le_bytes());
+        min_dex[40..44].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        let dex = DexFile::parse(&min_dex).expect("dex");
+        let ssa = lift_to_ssa(&cfg, &dex);
+        let res = reverify_method_equivalence("arrTest", &insns, &ssa);
+        assert_eq!(res.status, VerificationStatus::Verified);
+        assert!(res.divergences.is_empty());
+    }
 }

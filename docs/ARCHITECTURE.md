@@ -1,5 +1,9 @@
 # System Architecture: DeDex
 
+<p align="center">
+  <img src="../images/DeDex%20Evidence-Backed%20Android%20Decompiler.png" alt="DeDex Evidence-Backed Android Decompiler" width="740" />
+</p>
+
 ## 1. Workspace Layout (Cargo Workspace)
 DeDex is structured as a modular Cargo workspace so it can compile into a single standalone binary, a Python/PyO3 plugin for **RAA**, or embedded library crates.
 
@@ -30,21 +34,47 @@ DeDex/
 
 ```mermaid
 flowchart LR
-    Input["APK / AAB / XAPK / DEX / SO"] --> Container["dedex-container\n(mmap, ZIP, AXML, ARSC, Sig)"]
-    Container --> Dex["dedex-dex\n(DEX/ART/Kotlin Metadata)"]
-    Container --> Native["dedex-native\n(ELF + SLEIGH -> NIR -> HIR)"]
-    Container --> Hybrid["dedex-hybrid\n(Flutter, Hermes, IL2CPP, .NET)"]
+    classDef input fill:#1e3a8a,stroke:#60a5fa,color:#ffffff,stroke-width:2px
+    classDef parse fill:#065f46,stroke:#34d399,color:#ffffff,stroke-width:2px
+    classDef ir fill:#5b21b6,stroke:#a78bfa,color:#ffffff,stroke-width:2px
+    classDef verify fill:#9a3412,stroke:#fb923c,color:#ffffff,stroke-width:2px
+    classDef ui fill:#0f766e,stroke:#2dd4bf,color:#ffffff,stroke-width:2px
 
-    Dex --> DalvikIR["dedex-dalvik-ir\n(SSA DIR + 5-Tier Cascade)"]
-    DalvikIR <--> JNI["dedex-jni\n(Cross-Layer Type & Xref Bridge)"]
+    Input["APK / AAB / XAPK / APKS / DEX / SO"]:::input --> Container["dedex-container\n(mmap, ZIP, Nested Splits, AXML, ARSC, Sig)"]:::parse
+    Container --> Dex["dedex-dex\n(DEX/CDEX/ART/Kotlin Metadata)"]:::parse
+    Container --> Native["dedex-native\n(ELF + Two-Mode Lift -> NIR -> HIR -> C99)"]:::parse
+    Container --> Hybrid["dedex-hybrid\n(Flutter, Hermes, IL2CPP, .NET, RN)"]:::parse
+
+    Dex --> DalvikIR["dedex-dalvik-ir\n(SSA DIR + Human-Readable 5-Tier Cascade)"]:::ir
+    DalvikIR <--> JNI["dedex-jni\n(Java_* & JNINativeMethod Bridge)"]:::ir
     Native <--> JNI
 
-    DalvikIR --> Verify["dedex-verify\n(3-Stage Self-Healing + Micro-Emulator)"]
+    DalvikIR --> Verify["dedex-verify\n(Before DEX vs After SSA & JVM .class)"]:::verify
     Native --> Verify
 
-    Verify -- "Pass" --> Surfaces["CLI / MCP / Agent / egui UI / RAA Plugin"]
-    Verify -- "Fallback / Mismatch" --> Learn["dedex-learn\n(Failure Corpus & Rule Synthesis)"]
+    Verify -- "Exact Match" --> Surfaces["CLI / MCP / Agent / egui IDE / RAA Plugin"]:::ui
+    Verify -- "Fallback / Mismatch" --> Learn["dedex-learn\n(Failure Corpus & Rule Synthesis)"]:::ir
     Learn -- "Promoted IR Rules" --> DalvikIR
+```
+
+### 2.1 Before-and-After Equivalence Verification Flow
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant DEX as Original DEX Bytecode
+    participant EMU as DalvikMicroEmulator (Before)
+    participant IR as SsaInterpreter (After IR)
+    participant JVM as javac + java Harness (After .class)
+    participant UI as dedex-ui / CLI Report
+
+    DEX->>EMU: Execute with SandboxHeap & deterministic seeds
+    DEX->>IR: Lift to SSA + Phi + SandboxHeap
+    DEX->>JVM: Emit human-readable Java + compile & run
+    EMU-->>UI: Before return value / state
+    IR-->>UI: After (SSA) return value / state
+    JVM-->>UI: After (JVM .class) return value / state
+    UI->>UI: Compare Before == After -> Exact Match / Diverged / Partial
 ```
 
 ---

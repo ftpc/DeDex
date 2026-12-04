@@ -1,4 +1,4 @@
-<h1><img src="images/icon.gif" alt="DeDex Icon" height="32" align="absmiddle" /> DeDex — Pure-Rust, Zero-Config, Self-Healing Android Decompiler</h1>
+<h1><img src="images/icon.png" alt="DeDex Icon" height="32" align="absmiddle" /> DeDex — Pure-Rust, Zero-Config, Self-Healing Android Decompiler</h1>
 
 <p align="center">
   <img src="https://img.shields.io/badge/RELEASE-V0.1.0-brightgreen?style=for-the-badge" alt="Release v0.1.0" />
@@ -6,7 +6,7 @@
   <img src="https://img.shields.io/badge/CLI%20COMMANDS-13%20COMMANDS-orange?style=for-the-badge" alt="13 CLI Commands" />
   <img src="https://img.shields.io/badge/MCP%20TOOLS-9%20TOOLS-purple?style=for-the-badge" alt="9 MCP Tools" />
   <br />
-  <img src="https://img.shields.io/badge/TESTS-29%20PASSING%20100%25-brightgreen?style=for-the-badge" alt="29 Tests Passing" />
+  <img src="https://img.shields.io/badge/TESTS-31%20PASSING%20100%25-brightgreen?style=for-the-badge" alt="31 Tests Passing" />
   <img src="https://img.shields.io/badge/CLIPPY-0%20WARNINGS-brightgreen?style=for-the-badge" alt="0 Warnings" />
   <img src="https://img.shields.io/badge/LICENSE-APACHE--2.0%20%2F%20MIT-blueviolet?style=for-the-badge" alt="License Apache-2.0 / MIT" />
 </p>
@@ -46,15 +46,15 @@
 ## Core Capabilities
 
 - **All-in-One Android Format & OS Coverage (API 1 – API 35+):**
-  - **Containers:** `.apk`, `.aab` (Protobuf `AndroidManifest.xml`), `.xapk`, `.apks` / `.apkm`, `.apex`.
+  - **Containers:** `.apk`, `.aab` (Protobuf `AndroidManifest.xml` + `debuggable`/`allowBackup`/XML reconstruction), `.xapk`, `.apks` / `.apkm` (recursive split `.apk` extraction), `.apex`.
   - **Signatures & Resources:** APK Signature Schemes v1, v2, v3, v3.1, Source Stamp, v4 (`.idsig`) with full `SHA-256` / `SHA-1` / `MD5` certificate fingerprints, binary `AXML`, and `resources.arsc` (standard, sparse, and `OFFSET16` compact tables).
   - **Dalvik / ART / Kotlin:** Zero-copy `memmap2` DEX (`035`–`041`), Compact DEX (`cdex001`), `.vdex`, `.odex`, `.oat`, `@kotlin.Metadata` protobuf wire decoding, Kotlin `suspend` / `data class` / synthetic lambda detection, and ProGuard/R8 `mapping.txt` retracing.
   - **Native `.so` & Cross-Layer JNI:** Pure-Rust ELF32/ELF64 parser (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`, `riscv64`), **Two-Mode Native Pipeline** (`AutoCascade` Deep ISA → Fast fallback, `Deep`, `Fast`) for NIR → HIR → C pseudocode lifting, automated `Java_*` / `RegisterNatives` / `JNIEnv` cross-layer signature propagation, Split APK / `.so` side-loading, and **C99 / Android NDK `CMakeLists.txt` + `jni_stubs.h` export**.
   - **Hybrid Runtimes:** Auto-detection and extraction for **Flutter** (`libapp.so` Dart AOT snapshots), **React Native** (Hermes `.hbc`), **Unity** (`global-metadata.dat`), **Xamarin / .NET** (`ECMA-335` `.dll`), and **WebView** assets.
-- **5-Tier Never-Fail Cascade & DREAM-Style Structuring:**
-  - Per-method panic (`catch_unwind`) and instruction/CFG budget isolation guarantees **100% method completion** across Tier 1 (Structured Java/Kotlin: `if/else`, `while`, `do-while`, `switch`, `try/catch`) through Tier 5 (Annotated Smali + `.dot` CFG).
-- **Recompilable Output & Differential Reverification (`dedex reverify`):**
-  - Emits standalone recompilable `.java` compilation units and verifies behavioral equivalence by differentially executing **original Dalvik bytecode** (`DalvikMicroEmulator`) against **lifted SSA IR** (`SsaInterpreter`), with optional `javac` round-trip compilation checks.
+- **Human-Readable 5-Tier Never-Fail Cascade & DREAM Structuring:**
+  - Per-method panic (`catch_unwind`) and instruction/CFG budget isolation guarantees **100% method completion** across Tier 1 (Structured Java/Kotlin with debug-info parameter names, type-aware variable naming, `import` emission, single-use expression inlining, `new`+`<init>` collapsing, `null`/`boolean` constant typing, recursive `if/else`, `while`, `do-while`, `switch`, `try/catch`) through Tier 5 (Annotated Smali + `.dot` CFG).
+- **Before-and-After Equivalence Verification (`dedex reverify` & Reverify Tab):**
+  - Emits standalone recompilable `.java` compilation units and verifies behavioral equivalence by comparing **Before (original Dalvik bytecode in `DalvikMicroEmulator` + `SandboxHeap`)** against **After (lifted `SsaInterpreter` + compiled `.class` executed on `java` JVM)** across deterministic input seeds.
 - **Self-Evolving Failure Corpus (`dedex-learn`):**
   - Fingerprints Tier 2–5 fallbacks without user PII, synthesizes deterministic IR rewrite rules, and gates rule promotion on **zero corpus regressions**.
 - **Security, Billing & Entitlement Audit & Fast Search:**
@@ -66,6 +66,39 @@
 
 ---
 
+## Architecture & Before/After Verification Pipeline
+
+```mermaid
+flowchart LR
+    classDef input fill:#1e3a8a,stroke:#60a5fa,color:#ffffff,stroke-width:2px
+    classDef parse fill:#065f46,stroke:#34d399,color:#ffffff,stroke-width:2px
+    classDef ir fill:#5b21b6,stroke:#a78bfa,color:#ffffff,stroke-width:2px
+    classDef verify fill:#9a3412,stroke:#fb923c,color:#ffffff,stroke-width:2px
+    classDef ui fill:#0f766e,stroke:#2dd4bf,color:#ffffff,stroke-width:2px
+
+    In["APK / AAB / XAPK / APKS<br/>DEX / VDEX / OAT / SO"]:::input --> Cont["dedex-container<br/>ZIP, AXML, AAB Proto, Sig v1-v4"]:::parse
+    Cont --> Dex["dedex-dex<br/>Zero-Copy DEX / CDEX / Kotlin"]:::parse
+    Cont --> Nat["dedex-native<br/>ELF ARM64/ARMv7/x86_64/RISC-V"]:::parse
+    Cont --> Hyb["dedex-hybrid<br/>Flutter, Hermes, IL2CPP, .NET"]:::parse
+
+    Dex --> IR["dedex-dalvik-ir<br/>Human-Readable 5-Tier Cascade<br/>(Imports, Naming, Inlining)"]:::ir
+    IR <--> JNI["dedex-jni<br/>Java_* & JNINativeMethod Bridge"]:::ir
+    Nat <--> JNI
+
+    Dex --> Before["BEFORE: DalvikMicroEmulator<br/>+ SandboxHeap"]:::verify
+    IR --> AfterSSA["AFTER: SsaInterpreter<br/>+ SsaHeap"]:::verify
+    IR --> AfterJVM["AFTER: javac + java<br/>Compiled .class Harness"]:::verify
+
+    Before --> Diff{"Before == After<br/>Equivalence?"}:::verify
+    AfterSSA --> Diff
+    AfterJVM --> Diff
+
+    Diff -- "Exact Match" --> Out["Desktop IDE (dedex-ui)<br/>CLI / MCP / Agent / RAA"]:::ui
+    Diff -- "Partial / Divergence" --> Learn["dedex-learn<br/>Failure Corpus & Rules"]:::ir
+```
+
+---
+
 ## CLI & MCP Tools
 
 | Surface | Commands / Tools |
@@ -74,6 +107,10 @@
 | **MCP (`dedex mcp`)** | `dedex_inspect_package`, `dedex_search_classes`, `dedex_decompile_class`, `dedex_decompile_method`, `dedex_jni_xrefs`, `dedex_decompile_native`, `dedex_emulate_decrypt`, `dedex_verify_method`, `dedex_analyze_billing` |
 
 ## Desktop IDE
+
+<p align="center">
+  <img src="images/DeDex%20Android%20Decompiler%20Banner.png" alt="DeDex Desktop IDE Banner" width="760" />
+</p>
 
 Launch `dedex-ui.exe` for the 4-pane synchronized IDE featuring non-blocking package loading, multi-tab decompiled code with VS Code Dark+/Light+ syntax highlighting, Project Explorer, Class & DEX String fuzzy search, Visual CFG rendering, Interactive Micro-Emulator (`F6`), Clickable JNI Xrefs, Plugin Marketplace (`JD-GUI`, `Apktool`, `JADX`, `ADB`, `Uber APK Signer`), Android ADB & Gradle Build menu, native Windows File Explorer picker, Drag & Drop, DeDex/Gradle Project Import & Export, and a multi-tab Terminal (`DeDex CLI`, `CMD`, `PowerShell`, `ADB`).
 
