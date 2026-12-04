@@ -1,7 +1,8 @@
 //! Import/Export for DeDex projects (`.dedex.json`), Android Studio/Gradle Java projects, and Security reports.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use dedex_agent::playbook::AuditFinding;
@@ -48,6 +49,25 @@ pub fn import_dedex_project(path: &Path) -> Result<DedexProject, String> {
     serde_json::from_str(&raw).map_err(|e| e.to_string())
 }
 
+/// Detected third-party or AndroidX library mapped to a Gradle coordinate.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DetectedLibrary {
+    pub package_prefix: String,
+    pub gradle_coord: String,
+    pub class_count: usize,
+}
+
+/// Result of verifying all `import` packages and libraries in a decompiled Gradle project.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ClasspathVerificationReport {
+    pub total_imports_checked: usize,
+    pub resolved_in_project: usize,
+    pub resolved_in_sdk: usize,
+    pub resolved_via_gradle: Vec<DetectedLibrary>,
+    pub local_jars: Vec<String>,
+    pub missing_imports: Vec<String>,
+}
+
 /// Summary counts produced by whole-package decompilation.
 #[derive(Debug, Clone, Default)]
 pub struct WholeDecompileStats {
@@ -55,7 +75,258 @@ pub struct WholeDecompileStats {
     pub smali_written: usize,
     pub native_libs_written: usize,
     pub extracted_files_written: usize,
+    pub libraries_detected: usize,
+    pub imports_verified: usize,
+    pub missing_imports: usize,
     pub cancelled: bool,
+}
+
+const KNOWN_LIBRARY_MAP: &[(&str, &str)] = &[
+    ("androidx.appcompat.", "androidx.appcompat:appcompat:1.7.0"),
+    ("androidx.core.", "androidx.core:core-ktx:1.13.1"),
+    ("androidx.fragment.", "androidx.fragment:fragment-ktx:1.8.2"),
+    ("androidx.activity.", "androidx.activity:activity-ktx:1.9.1"),
+    (
+        "androidx.lifecycle.",
+        "androidx.lifecycle:lifecycle-runtime-ktx:2.8.4",
+    ),
+    (
+        "androidx.recyclerview.",
+        "androidx.recyclerview:recyclerview:1.3.2",
+    ),
+    (
+        "androidx.constraintlayout.",
+        "androidx.constraintlayout:constraintlayout:2.1.4",
+    ),
+    ("androidx.compose.", "androidx.compose.ui:ui:1.6.8"),
+    (
+        "androidx.navigation.",
+        "androidx.navigation:navigation-fragment-ktx:2.7.7",
+    ),
+    ("androidx.room.", "androidx.room:room-runtime:2.6.1"),
+    ("androidx.work.", "androidx.work:work-runtime-ktx:2.9.1"),
+    (
+        "com.google.android.material.",
+        "com.google.android.material:material:1.12.0",
+    ),
+    ("com.google.gson.", "com.google.code.gson:gson:2.11.0"),
+    (
+        "com.google.firebase.",
+        "com.google.firebase:firebase-bom:33.1.2",
+    ),
+    (
+        "com.google.android.gms.",
+        "com.google.android.gms:play-services-base:18.5.0",
+    ),
+    (
+        "com.android.billingclient.",
+        "com.android.billingclient:billing:7.0.0",
+    ),
+    ("okhttp3.", "com.squareup.okhttp3:okhttp:4.12.0"),
+    ("okio.", "com.squareup.okio:okio:3.9.0"),
+    ("retrofit2.", "com.squareup.retrofit2:retrofit:2.11.0"),
+    (
+        "com.bumptech.glide.",
+        "com.github.bumptech.glide:glide:4.16.0",
+    ),
+    ("io.reactivex.", "io.reactivex.rxjava3:rxjava:3.1.8"),
+    (
+        "kotlinx.coroutines.",
+        "org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1",
+    ),
+    ("kotlin.", "org.jetbrains.kotlin:kotlin-stdlib:2.0.0"),
+];
+
+fn is_sdk_import(import_fqn: &str) -> bool {
+    import_fqn.starts_with("java.")
+        || import_fqn.starts_with("javax.")
+        || import_fqn.starts_with("android.")
+        || import_fqn.starts_with("dalvik.")
+        || import_fqn.starts_with("org.json.")
+        || import_fqn.starts_with("org.w3c.")
+        || import_fqn.starts_with("org.xml.")
+        || import_fqn.starts_with("org.apache.")
+}
+
+fn match_known_library(fqn: &str) -> Option<(&'static str, &'static str)> {
+    KNOWN_LIBRARY_MAP
+        .iter()
+        .find(|(prefix, _)| fqn.starts_with(prefix))
+        .copied()
+}
+
+fn collect_java_files_and_imports(java_dir: &Path) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut project_classes = BTreeSet::new();
+    let mut imports = BTreeSet::new();
+    let mut stack: Vec<PathBuf> = vec![java_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("java") {
+                if let Ok(rel) = path.strip_prefix(java_dir) {
+                    let fqn = rel
+                        .to_string_lossy()
+                        .replace(['/', '\\'], ".")
+                        .trim_end_matches(".java")
+                        .to_string();
+                    project_classes.insert(fqn);
+                }
+                if let Ok(src) = fs::read_to_string(&path) {
+                    for line in src.lines() {
+                        let trimmed = line.trim();
+                        if let Some(rest) = trimmed.strip_prefix("import ") {
+                            let clean = rest
+                                .trim_start_matches("static ")
+                                .trim_end_matches(';')
+                                .trim();
+                            if !clean.is_empty() {
+                                imports.insert(clean.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (project_classes, imports)
+}
+
+/// Verifies all `import` packages in decompiled Java sources against project classes,
+/// Android/Java SDK packages, local `libs/*.jar`, and mapped Gradle libraries.
+pub fn verify_decompiled_classpath(
+    java_dir: &Path,
+    libs_dir: &Path,
+    dex_buffers: &[Vec<u8>],
+) -> ClasspathVerificationReport {
+    let (mut project_classes, imports) = collect_java_files_and_imports(java_dir);
+
+    for raw in dex_buffers {
+        if let Ok(dex) = DexFile::parse(raw) {
+            for i in 0..dex.class_count() {
+                if let Ok(outline) = dex.class_outline(i) {
+                    let fqn = outline
+                        .descriptor
+                        .trim_start_matches('L')
+                        .trim_end_matches(';')
+                        .replace(['/', '$'], ".");
+                    project_classes.insert(fqn);
+                }
+            }
+        }
+    }
+
+    let mut local_jars = Vec::new();
+    if let Ok(entries) = fs::read_dir(libs_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("jar") {
+                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    local_jars.push(name.to_string());
+                }
+            }
+        }
+    }
+    local_jars.sort();
+
+    let mut lib_counts: BTreeMap<(&'static str, &'static str), usize> = BTreeMap::new();
+    for cls in &project_classes {
+        if let Some(lib) = match_known_library(cls) {
+            *lib_counts.entry(lib).or_insert(0) += 1;
+        }
+    }
+
+    let mut resolved_in_project = 0usize;
+    let mut resolved_in_sdk = 0usize;
+    let mut missing_imports = Vec::new();
+
+    for imp in &imports {
+        let base_imp = imp.trim_end_matches(".*");
+        if project_classes.contains(imp) || project_classes.iter().any(|c| c.starts_with(base_imp))
+        {
+            resolved_in_project += 1;
+        } else if is_sdk_import(imp) {
+            resolved_in_sdk += 1;
+        } else if let Some(lib) = match_known_library(imp) {
+            *lib_counts.entry(lib).or_insert(0) += 1;
+        } else if local_jars.is_empty() {
+            missing_imports.push(imp.clone());
+        }
+    }
+
+    let resolved_via_gradle = lib_counts
+        .into_iter()
+        .map(|((prefix, coord), class_count)| DetectedLibrary {
+            package_prefix: prefix.to_string(),
+            gradle_coord: coord.to_string(),
+            class_count,
+        })
+        .collect();
+
+    ClasspathVerificationReport {
+        total_imports_checked: imports.len(),
+        resolved_in_project,
+        resolved_in_sdk,
+        resolved_via_gradle,
+        local_jars,
+        missing_imports,
+    }
+}
+
+pub fn build_maven_pom_file(pkg_id: &str, classpath: &ClasspathVerificationReport) -> String {
+    let (group_id, artifact_id) = pkg_id.rsplit_once('.').unwrap_or(("com.dedex", pkg_id));
+    let mut deps_xml = String::new();
+    for lib in &classpath.resolved_via_gradle {
+        let mut parts = lib.gradle_coord.splitn(3, ':');
+        if let (Some(g), Some(a), Some(v)) = (parts.next(), parts.next(), parts.next()) {
+            deps_xml.push_str(&format!(
+                "        <dependency>\n            <groupId>{g}</groupId>\n            <artifactId>{a}</artifactId>\n            <version>{v}</version>\n        </dependency>\n"
+            ));
+        }
+    }
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<project xmlns=\"http://maven.apache.org/POM/4.0.0\"\n         xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"\n         xsi:schemaLocation=\"http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd\">\n    <modelVersion>4.0.0</modelVersion>\n    <groupId>{group_id}</groupId>\n    <artifactId>{artifact_id}</artifactId>\n    <version>1.0.0</version>\n    <packaging>jar</packaging>\n    <properties>\n        <maven.compiler.source>11</maven.compiler.source>\n        <maven.compiler.target>11</maven.compiler.target>\n        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>\n    </properties>\n    <repositories>\n        <repository>\n            <id>google</id>\n            <url>https://maven.google.com</url>\n        </repository>\n        <repository>\n            <id>central</id>\n            <url>https://repo.maven.apache.org/maven2</url>\n        </repository>\n    </repositories>\n    <build>\n        <sourceDirectory>app/src/main/java</sourceDirectory>\n    </build>\n    <dependencies>\n{deps_xml}    </dependencies>\n</project>\n"
+    )
+}
+
+pub fn build_app_gradle_file(
+    pkg_id: &str,
+    min_sdk: u32,
+    target_sdk: u32,
+    native_libs_written: usize,
+    classpath: &ClasspathVerificationReport,
+) -> String {
+    let native_gradle_block = if native_libs_written > 0 {
+        "\n    externalNativeBuild {\n        cmake {\n            path \"src/main/cpp/CMakeLists.txt\"\n        }\n    }"
+    } else {
+        ""
+    };
+    let mut deps = String::from("    implementation fileTree(dir: 'libs', include: ['*.jar'])\n");
+    for lib in &classpath.resolved_via_gradle {
+        deps.push_str(&format!("    implementation '{}'\n", lib.gradle_coord));
+    }
+    let missing_note = if classpath.missing_imports.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n// Unresolved imports not matched to SDK or known Maven coordinates ({}):\n// {}\n",
+            classpath.missing_imports.len(),
+            classpath
+                .missing_imports
+                .iter()
+                .take(15)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    format!(
+        "plugins {{\n    id 'com.android.application'\n}}\n\nandroid {{\n    namespace '{pkg_id}'\n    compileSdk {target_sdk}\n    defaultConfig {{\n        applicationId '{pkg_id}'\n        minSdk {min_sdk}\n        targetSdk {target_sdk}\n    }}{native_gradle_block}\n}}\n\nrepositories {{\n    google()\n    mavenCentral()\n}}\n\ndependencies {{\n{deps}}}\n{missing_note}"
+    )
 }
 
 fn export_dex_classes<F>(
@@ -248,9 +519,8 @@ where
         return Ok(WholeDecompileStats {
             classes_written,
             smali_written,
-            native_libs_written: 0,
-            extracted_files_written: 0,
             cancelled: true,
+            ..Default::default()
         });
     }
 
@@ -265,8 +535,8 @@ where
                 classes_written,
                 smali_written,
                 native_libs_written,
-                extracted_files_written: 0,
                 cancelled: true,
+                ..Default::default()
             });
         }
         let rel = lib_name.strip_prefix("lib/").unwrap_or(lib_name.as_str());
@@ -291,6 +561,7 @@ where
                         native_libs_written,
                         extracted_files_written,
                         cancelled: true,
+                        ..Default::default()
                     });
                 }
                 if idx == 0 || idx % 200 == 0 {
@@ -345,6 +616,16 @@ where
     }
 
     on_progress(
+        0.92,
+        "Verifying library imports & classpath dependencies...".to_string(),
+    );
+    let libs_dir = app_dir.join("libs");
+    let classpath_report = verify_decompiled_classpath(&java_dir, &libs_dir, dex_buffers);
+    let classpath_json =
+        serde_json::to_string_pretty(&classpath_report).unwrap_or_else(|_| "{}".to_string());
+    fs::write(out_root.join("classpath_report.json"), classpath_json)?;
+
+    on_progress(
         0.94,
         "Writing AndroidManifest.xml, Gradle & tech metadata...".to_string(),
     );
@@ -364,16 +645,19 @@ where
         out_root.join("settings.gradle"),
         "rootProject.name = \"DeDexProject\"\ninclude(\":app\")\n",
     )?;
-    let native_gradle_block = if native_libs_written > 0 {
-        "\n    externalNativeBuild {\n        cmake {\n            path \"src/main/cpp/CMakeLists.txt\"\n        }\n    }"
-    } else {
-        ""
-    };
     fs::write(
         app_dir.join("build.gradle"),
-        format!(
-            "plugins {{\n    id 'com.android.application'\n}}\n\nandroid {{\n    namespace '{pkg_id}'\n    compileSdk {target_sdk}\n    defaultConfig {{\n        applicationId '{pkg_id}'\n        minSdk {min_sdk}\n        targetSdk {target_sdk}\n    }}{native_gradle_block}\n}}\n"
+        build_app_gradle_file(
+            pkg_id,
+            min_sdk,
+            target_sdk,
+            native_libs_written,
+            &classpath_report,
         ),
+    )?;
+    fs::write(
+        out_root.join("pom.xml"),
+        build_maven_pom_file(pkg_id, &classpath_report),
     )?;
 
     // Technology-specific project folders
@@ -424,6 +708,11 @@ where
         smali_written,
         native_libs_written,
         extracted_files_written,
+        libraries_detected: classpath_report.resolved_via_gradle.len(),
+        imports_verified: classpath_report.resolved_in_project
+            + classpath_report.resolved_in_sdk
+            + classpath_report.resolved_via_gradle.len(),
+        missing_imports: classpath_report.missing_imports.len(),
         cancelled: false,
     })
 }
@@ -512,16 +801,25 @@ pub fn export_gradle_project(
     let native_cnt = export_native_cpp_tree(&cpp_dir, lib_buffers, jni_xrefs, budget)?;
     let has_native_cmake = native_cnt > 0;
 
-    let native_gradle_block = if has_native_cmake {
-        "\n    externalNativeBuild {\n        cmake {\n            path \"src/main/cpp/CMakeLists.txt\"\n        }\n    }"
-    } else {
-        ""
-    };
+    let libs_dir = app_dir.join("libs");
+    let classpath_report = verify_decompiled_classpath(&java_dir, &libs_dir, dex_buffers);
+    let classpath_json =
+        serde_json::to_string_pretty(&classpath_report).unwrap_or_else(|_| "{}".to_string());
+    fs::write(out_root.join("classpath_report.json"), classpath_json)?;
+
     fs::write(
         app_dir.join("build.gradle"),
-        format!(
-            "plugins {{\n    id 'com.android.application'\n}}\n\nandroid {{\n    namespace '{pkg_id}'\n    compileSdk {target_sdk}\n    defaultConfig {{\n        applicationId '{pkg_id}'\n        minSdk {min_sdk}\n        targetSdk {target_sdk}\n    }}{native_gradle_block}\n}}\n"
+        build_app_gradle_file(
+            pkg_id,
+            min_sdk,
+            target_sdk,
+            usize::from(has_native_cmake),
+            &classpath_report,
         ),
+    )?;
+    fs::write(
+        out_root.join("pom.xml"),
+        build_maven_pom_file(pkg_id, &classpath_report),
     )?;
 
     let mf_xml = manifest
@@ -535,4 +833,37 @@ pub fn export_gradle_project(
     fs::write(main_dir.join("AndroidManifest.xml"), mf_xml)?;
 
     Ok(exported)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classpath_verifier_detects_gradle_sdk_and_missing_imports() {
+        let tmp = std::env::temp_dir().join("dedex_cp_verify_test");
+        let _ = fs::remove_dir_all(&tmp);
+        let java_dir = tmp.join("app/src/main/java/com/example/app");
+        let libs_dir = tmp.join("app/libs");
+        fs::create_dir_all(&java_dir).ok();
+        fs::create_dir_all(&libs_dir).ok();
+        let src = "package com.example.app;\nimport android.os.Bundle;\nimport androidx.appcompat.app.AppCompatActivity;\nimport okhttp3.OkHttpClient;\nimport com.custom.missing.Foo;\npublic class MainActivity {}\n";
+        fs::write(java_dir.join("MainActivity.java"), src).ok();
+
+        let report = verify_decompiled_classpath(&tmp.join("app/src/main/java"), &libs_dir, &[]);
+        assert_eq!(report.total_imports_checked, 4);
+        assert_eq!(report.resolved_in_sdk, 1);
+        assert_eq!(report.resolved_via_gradle.len(), 2);
+        assert_eq!(
+            report.missing_imports,
+            vec!["com.custom.missing.Foo".to_string()]
+        );
+        let gradle = build_app_gradle_file("com.example.app", 24, 35, 0, &report);
+        assert!(gradle.contains("androidx.appcompat:appcompat:1.7.0"));
+        assert!(gradle.contains("com.squareup.okhttp3:okhttp:4.12.0"));
+        let pom = build_maven_pom_file("com.example.app", &report);
+        assert!(pom.contains("<groupId>androidx.appcompat</groupId>"));
+        assert!(pom.contains("<artifactId>okhttp</artifactId>"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

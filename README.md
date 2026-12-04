@@ -6,7 +6,7 @@
   <img src="https://img.shields.io/badge/CLI%20COMMANDS-13%20COMMANDS-orange?style=for-the-badge" alt="13 CLI Commands" />
   <img src="https://img.shields.io/badge/MCP%20TOOLS-9%20TOOLS-purple?style=for-the-badge" alt="9 MCP Tools" />
   <br />
-  <img src="https://img.shields.io/badge/TESTS-31%20PASSING%20100%25-brightgreen?style=for-the-badge" alt="31 Tests Passing" />
+  <img src="https://img.shields.io/badge/TESTS-35%20PASSING%20100%25-brightgreen?style=for-the-badge" alt="35 Tests Passing" />
   <img src="https://img.shields.io/badge/CLIPPY-0%20WARNINGS-brightgreen?style=for-the-badge" alt="0 Warnings" />
   <img src="https://img.shields.io/badge/LICENSE-APACHE--2.0%20%2F%20MIT-blueviolet?style=for-the-badge" alt="License Apache-2.0 / MIT" />
 </p>
@@ -34,7 +34,7 @@
 </p>
 
 <p align="center">
-  <img src="images/DeDex_Android_Reverse_Engineering_01.png" alt="DeDex Android Reverse Engineering" width="760" />
+  <img src="images/DeDex_Android_Decompiler_Banner.png" alt="DeDex Android Reverse Engineering" width="760" />
 </p>
 
 ## Overview
@@ -62,7 +62,10 @@
   - **Subscription, Billing, License & Entitlement Auditor** (`dedex billing-audit` / `dedex_analyze_billing`) with controlled sandboxed micro-emulation (`seed=0` / `seed=1`).
   - Embedded inverted trigram + fuzzy `SymbolIndex` (`dedex search`) for sub-millisecond class/method lookup.
 - **Desktop IDE (`dedex-ui`):**
-  - Asynchronous O(1) class & `.so` decompilation with live **bottom-right status progress bar**, multi-tab **VS Code Dark+ / Light+ editor** (line numbers, `Ctrl+F` find, word wrap, edit mode) supporting Java/Kotlin, Smali, C, `.csv` (interactive table + raw view), `.html`, `.xml`, `.json`, `.class`, and `.txt`/log files, **One-Click Analyzer**, **Project Explorer**, **Class & DEX String Search**, **Visual CFG Graph + Smali**, **Filterable JNI Xrefs + Split APK `.so` Loader**, **Interactive Micro-Emulator (`F6`)**, **Inspector** (`Smali/CFG`, `JNI Xrefs`, `Manifest & Signatures`, `Security & Billing`, `Reverify`), **Plugin Marketplace** (`JD-GUI`, `Apktool`, `JADX`, `ADB`, `Uber APK Signer`) with top-bar decompiler selector, **Android ADB & Gradle Build** menu, **Native Windows File Explorer** picker, **Drag & Drop**, **DeDex/Gradle Project Import & Export**, and a **Multi-Tab Terminal** (`DeDex CLI`, `CMD`, `PowerShell`, `ADB`).
+  - **VS Code / Eclipse / Notepad++ Hybrid Workflow:** Welcome page with startup toggle, Project Explorer + Classes tree, **Eclipse-style Right Outline** (`Method View | Full Class (.java)` + method list), **Bottom Multi-Panel** (`DeDex CLI`, `CMD`, `PowerShell`, `ADB` terminals + `Smali / CFG`, `JNI Xrefs`, `Manifest`, `Security`, `Reverify`, `🐞 Debug`), **VS Code Dark+ / Light+ editor** (default edit mode with line numbers, `Ctrl+G` Go to Line, tab right-click `Close / Close Others / Close All`, status bar `Ln | chars | UTF-8 | language`), and a floating **Notepad++-style Search Dialog** (`Ctrl+F` / `Ctrl+H`: `Find`, `Replace`, `Find in Files`, `Find in Projects`, `Mark`, `Normal / Extended / Regex`, `Transparency`, collapsible `^` / `v`).
+  - **Step Debugger & Live ADB/JDWP (`🐞 Debug`):** Step-by-step Dalvik bytecode micro-emulator (`F6` Start, `F10` Step Over, Step Back, Continue, hex/inline breakpoints, live `v0..vN` register inspector) plus `adb jdwp`, `adb forward`, `am start -D`, and Logcat.
+  - **Library Import Verification, Gradle + Maven & One-Click Rebuild (`🔨 Import & Rebuild`):** Automatically scans decompiled `.java` `import`s and DEX classes against SDK, local `app/libs/*.jar`, and Jetpack/Maven artifacts (`classpath_report.json`), generates both **`app/build.gradle`** and **`pom.xml`**, saves edited `.java` files directly into the project tree, and rebuilds + signs APKs in one click.
+  - **Plugins & Native Support:** Plugin Marketplace (`JD-GUI`, `Apktool`, `JADX`, `ADB`, `Uber APK Signer`), native Windows File Explorer picker, Drag & Drop, and `.csv` / `.html` / `.xml` / `.json` / `.class` / `.txt` viewers.
 
 ---
 
@@ -109,10 +112,10 @@ flowchart LR
 ## Desktop IDE
 
 <p align="center">
-  <img src="images/DeDex%20Android%20Decompiler%20Banner.png" alt="DeDex Desktop IDE Banner" width="760" />
+  <img src="images/DeDux_UI.png" alt="DeDex Desktop IDE Banner" width="760" />
 </p>
 
-Launch `dedex-ui.exe` for the 4-pane synchronized IDE featuring non-blocking package loading, multi-tab decompiled code with VS Code Dark+/Light+ syntax highlighting, Project Explorer, Class & DEX String fuzzy search, Visual CFG rendering, Interactive Micro-Emulator (`F6`), Clickable JNI Xrefs, Plugin Marketplace (`JD-GUI`, `Apktool`, `JADX`, `ADB`, `Uber APK Signer`), Android ADB & Gradle Build menu, native Windows File Explorer picker, Drag & Drop, DeDex/Gradle Project Import & Export, and a multi-tab Terminal (`DeDex CLI`, `CMD`, `PowerShell`, `ADB`).
+Launch `dedex-ui.exe` for the 4-pane synchronized IDE featuring a Welcome page, Project Explorer + Classes tree, **Eclipse-style Right Outline** (`Method View | Full Class (.java)` + method list), **Bottom Panel** (`DeDex CLI`, `CMD`, `PowerShell`, `ADB` terminals + `Smali / CFG`, `JNI Xrefs`, `Manifest`, `Security`, `Reverify`, `🐞 Debug`), **Notepad++-style Search/Replace/Mark/Files/Projects dialog** (`Ctrl+F` / `Ctrl+H`), **Dalvik Step Debugger** (`F6`/`F10`/breakpoints/registers) & **ADB/JDWP**, **Library Import & Classpath Verification** with **Gradle + Maven (`pom.xml`)** export, and **One-Click Import, Rebuild & Sign APK** (`🔨 Import & Rebuild`).
 
 ## Quickstart
 

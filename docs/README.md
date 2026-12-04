@@ -17,7 +17,7 @@
 | [CLI_MCP_AGENT_PLUGIN_SPEC.md](./CLI_MCP_AGENT_PLUGIN_SPEC.md) | Contracts for CLI, MCP tools, Agent loop, Standalone `egui` app, and Plugin/RAA interfaces |
 | [AUDIT_SECURITY.md](./AUDIT_SECURITY.md) | Threat model for malicious APKs, parser hardening, micro-emulator sandboxing, and MCP/plugin security |
 | [TESTING.md](./TESTING.md) | Fuzzing, differential verification, Failure Corpus regression gates, and A/A benchmarking |
-| [RELEASES.md](../RELEASES.md) | Release notes for `v0.1.0` and `v0.1.1` |
+| [RELEASES.md](../RELEASES.md) | Release notes for `v0.1.0`, `v0.1.1`, and `v0.1.2` |
 
 ## Core Design Pillars
 

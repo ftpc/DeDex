@@ -45,8 +45,9 @@ use dialogs::{
 };
 use eframe::egui;
 use project::{
-    decompile_whole_package_with_archive, export_dedex_project, export_gradle_project,
-    import_dedex_project, DedexProject,
+    build_app_gradle_file, build_maven_pom_file, decompile_whole_package_with_archive,
+    export_dedex_project, export_gradle_project, import_dedex_project, verify_decompiled_classpath,
+    DedexProject,
 };
 use search_dialog::{
     byte_offset_to_line_and_preview, collect_matching_files, find_matches_with_options,
@@ -639,6 +640,7 @@ pub struct DedexApp {
     adb_jdwp_port: String,
     left_tab: LeftTab,
     right_tab: RightTab,
+    bottom_inspector_active: bool,
     loaded_dex_buffers: Arc<Vec<Vec<u8>>>,
     loaded_so_buffers: Arc<Vec<(String, Vec<u8>)>>,
     loaded_archive_raw: Option<Vec<u8>>,
@@ -740,6 +742,7 @@ impl Default for DedexApp {
             adb_jdwp_port: "8700".to_string(),
             left_tab: LeftTab::ProjectExplorer,
             right_tab: RightTab::SmaliAndCfg,
+            bottom_inspector_active: false,
             loaded_dex_buffers: Arc::new(Vec::new()),
             loaded_so_buffers: Arc::new(Vec::new()),
             loaded_archive_raw: None,
@@ -1428,12 +1431,15 @@ impl DedexApp {
                         )
                     } else {
                         format!(
-                            "Decompiled project to {}: {} Java classes, {} Smali units, {} native .so libs, {} resource/asset files",
+                            "Decompiled project to {}: {} Java classes, {} Smali units, {} .so libs, {} files | Classpath: {} libs detected, {} imports verified, {} missing",
                             out_root.display(),
                             stats.classes_written,
                             stats.smali_written,
                             stats.native_libs_written,
-                            stats.extracted_files_written
+                            stats.extracted_files_written,
+                            stats.libraries_detected,
+                            stats.imports_verified,
+                            stats.missing_imports
                         )
                     };
                     let _ = tx.send(ProgressMsg::Finished {
@@ -1647,6 +1653,9 @@ impl DedexApp {
                                         );
                                         self.last_reverify = Some(res);
                                         self.last_before_after = Some(ba);
+                                        self.console.visible = true;
+                                        self.console.minimized = false;
+                                        self.bottom_inspector_active = true;
                                         self.right_tab = RightTab::Reverification;
                                     }
                                 }
@@ -1715,7 +1724,9 @@ impl DedexApp {
                                                 })
                                                 .unwrap_or(0);
                                             self.debug_trace = trace;
-                                            self.show_right_panel = true;
+                                            self.console.visible = true;
+                                            self.console.minimized = false;
+                                            self.bottom_inspector_active = true;
                                             self.right_tab = RightTab::Debug;
                                         }
                                         Err(e) => {
@@ -1983,25 +1994,171 @@ impl DedexApp {
         );
     }
 
-    fn run_gradle_build(&mut self) {
-        let gradlew = Path::new("dedex_export_gradle").join("gradlew.bat");
-        if gradlew.exists() {
-            self.spawn_bg_command(
-                "Android Gradle Build",
-                &gradlew.display().to_string(),
-                vec!["assembleDebug".into()],
-                120,
-            );
+    fn active_project_dir(&self) -> String {
+        let p = self.path_input.trim().trim_matches('"');
+        let stem = Path::new(p)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("app");
+        let safe_stem = sanitize_c_identifier(stem);
+        let decomp_dir = format!("dedex_out\\{safe_stem}_project");
+        if Path::new(&decomp_dir).is_dir() {
+            decomp_dir
         } else {
-            self.spawn_bg_command(
-                "Android Gradle Build",
-                "cmd",
-                vec![
-                    "/C".into(),
-                    "cd dedex_export_gradle && gradle assembleDebug".into(),
-                ],
-                120,
+            "dedex_export_gradle".to_string()
+        }
+    }
+
+    fn run_gradle_build(&mut self) {
+        let proj_dir = self.active_project_dir();
+        if !Path::new(&proj_dir).exists() {
+            self.status_msg =
+                "No Gradle project found. Run 'Decompile All' or 'Export Gradle/Maven Project' first."
+                    .to_string();
+            return;
+        }
+        let extra = self.signer_extra_args();
+        let ps_dir = proj_dir.replace('\'', "''");
+        let ps = format!(
+            "Set-Location '{ps_dir}'; \
+             if (Test-Path '.\\gradlew.bat') {{ & .\\gradlew.bat assembleDebug }} else {{ & gradle assembleDebug }}; \
+             if ($LASTEXITCODE -ne 0) {{ throw ('Gradle build failed with exit code ' + $LASTEXITCODE) }}; \
+             $apk = Get-ChildItem 'app\\build\\outputs\\apk' -Recurse -Filter '*.apk' -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName; \
+             if ($apk) {{ \
+                 $signer = Get-ChildItem '..\\dedex_tools\\uber-apk-signer', 'dedex_tools\\uber-apk-signer' -Recurse -Filter '*.jar' -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName; \
+                 if ($signer) {{ New-Item -ItemType Directory -Force -Path '..\\signed','dedex_out\\signed' | Out-Null; & java -jar $signer -a $apk -o '..\\signed'{extra} }} \
+                 else {{ Write-Output ('Built APK: ' + $apk) }} \
+             }}"
+        );
+        self.spawn_bg_command(
+            &format!("Gradle Build & Sign ({proj_dir})"),
+            "powershell",
+            vec!["-NoProfile".into(), "-Command".into(), ps],
+            180,
+        );
+    }
+
+    fn run_maven_build(&mut self) {
+        let proj_dir = self.active_project_dir();
+        if !Path::new(&proj_dir).join("pom.xml").exists() {
+            self.status_msg =
+                "No pom.xml found. Run 'Decompile All' or 'Export Gradle/Maven Project' first."
+                    .to_string();
+            return;
+        }
+        let ps_dir = proj_dir.replace('\'', "''");
+        let ps = format!(
+            "Set-Location '{ps_dir}'; \
+             if (-not (Get-Command mvn -ErrorAction SilentlyContinue)) {{ throw 'Maven (mvn) not found on PATH.' }}; \
+             & mvn package -DskipTests"
+        );
+        self.spawn_bg_command(
+            &format!("Maven Build ({proj_dir})"),
+            "powershell",
+            vec!["-NoProfile".into(), "-Command".into(), ps],
+            180,
+        );
+    }
+
+    fn one_click_import_and_rebuild(&mut self) {
+        // 1. Flush all open edited tabs to disk
+        let proj_dir = self.active_project_dir();
+        let java_root = Path::new(&proj_dir).join("app/src/main/java");
+        for tab in &self.open_tabs {
+            match &tab.content {
+                EditorTabContent::DalvikClass {
+                    decompiled,
+                    recompilable_java,
+                    ..
+                } if java_root.is_dir() => {
+                    let rel = decompiled.java_name.replace('.', "/");
+                    let dest = java_root.join(format!("{rel}.java"));
+                    if let Some(parent) = dest.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let _ = std::fs::write(&dest, recompilable_java);
+                }
+                EditorTabContent::NativeOrFile {
+                    archive_path,
+                    code,
+                    is_native_so: false,
+                } if archive_path.starts_with("dedex_out") && Path::new(archive_path).is_file() => {
+                    let _ = std::fs::write(archive_path, code);
+                }
+                _ => {}
+            }
+        }
+
+        // 2. Ensure project exists (export Gradle + Maven if needed)
+        if !Path::new(&proj_dir).exists() && !self.loaded_dex_buffers.is_empty() {
+            let _ = export_gradle_project(
+                Path::new("dedex_export_gradle"),
+                self.manifest.as_ref(),
+                &self.loaded_dex_buffers,
+                &self.loaded_so_buffers,
+                &self.jni_xrefs,
+                &self.current_budget(),
             );
+        }
+        let proj_dir = self.active_project_dir();
+        let proj_path = Path::new(&proj_dir);
+        let java_dir = proj_path.join("app/src/main/java");
+        let libs_dir = proj_path.join("app/libs");
+        if java_dir.is_dir() {
+            // 3. Re-verify all library imports & classpath, regenerate build.gradle, pom.xml & classpath_report.json
+            let cp = verify_decompiled_classpath(&java_dir, &libs_dir, &self.loaded_dex_buffers);
+            let pkg_id = self
+                .manifest
+                .as_ref()
+                .map(|m| m.package_name.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("com.dedex.exported");
+            let min_sdk = self.manifest.as_ref().and_then(|m| m.min_sdk).unwrap_or(24);
+            let target_sdk = self
+                .manifest
+                .as_ref()
+                .and_then(|m| m.target_sdk)
+                .unwrap_or(35);
+            let has_cmake = proj_path.join("app/src/main/cpp/CMakeLists.txt").exists();
+            let _ = std::fs::write(
+                proj_path.join("app/build.gradle"),
+                build_app_gradle_file(pkg_id, min_sdk, target_sdk, usize::from(has_cmake), &cp),
+            );
+            let _ = std::fs::write(proj_path.join("pom.xml"), build_maven_pom_file(pkg_id, &cp));
+            let cp_json = serde_json::to_string_pretty(&cp).unwrap_or_else(|_| "{}".to_string());
+            let _ = std::fs::write(proj_path.join("classpath_report.json"), cp_json);
+            self.status_msg = format!(
+                "Verified {} libs ({} missing imports); starting rebuild...",
+                cp.resolved_via_gradle.len(),
+                cp.missing_imports.len()
+            );
+        }
+
+        // 4. Rebuild & sign (Apktool if decoded, otherwise Gradle, otherwise Maven)
+        let p = self.path_input.trim().trim_matches('"');
+        let stem = Path::new(p)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("app");
+        let safe_stem = sanitize_c_identifier(stem);
+        let apktool_dir = format!("dedex_out\\{safe_stem}_apktool");
+        if Path::new(&apktool_dir).is_dir() {
+            self.rebuild_and_sign_apktool();
+        } else if proj_path.join("app/build.gradle").exists()
+            && (proj_path.join("gradlew.bat").exists()
+                || std::process::Command::new("gradle")
+                    .arg("--version")
+                    .output()
+                    .is_ok())
+        {
+            self.run_gradle_build();
+        } else if proj_path.join("pom.xml").exists() {
+            self.run_maven_build();
+        } else {
+            self.status_msg =
+                "Open an APK/DEX and run 'Decompile All' first before rebuilding.".to_string();
         }
     }
 
@@ -2162,9 +2319,26 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
                     .unwrap_or(&decompiled.java_name)
                     .replace('$', "_");
                 let out_file = out_dir.join(format!("{simple}.java"));
-                match std::fs::write(&out_file, recompilable_java) {
-                    Ok(()) => self.status_msg = format!("Exported {}", out_file.display()),
-                    Err(e) => self.status_msg = format!("Export error: {e}"),
+                let mut saved_paths = Vec::new();
+                if std::fs::write(&out_file, recompilable_java).is_ok() {
+                    saved_paths.push(out_file.display().to_string());
+                }
+                let proj_dir = self.active_project_dir();
+                let java_root = Path::new(&proj_dir).join("app/src/main/java");
+                if java_root.is_dir() {
+                    let rel = decompiled.java_name.replace('.', "/");
+                    let proj_file = java_root.join(format!("{rel}.java"));
+                    if let Some(parent) = proj_file.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    if std::fs::write(&proj_file, recompilable_java).is_ok() {
+                        saved_paths.push(proj_file.display().to_string());
+                    }
+                }
+                if saved_paths.is_empty() {
+                    self.status_msg = format!("Export error writing {}", out_file.display());
+                } else {
+                    self.status_msg = format!("Saved edited Java to {}", saved_paths.join(" & "));
                 }
             }
             EditorTabContent::NativeOrFile {
@@ -2353,9 +2527,10 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
         ui.horizontal(|ui| {
             let mut close_idx = None;
             for (idx, tab) in self.console.tabs.iter().enumerate() {
-                let selected = self.console.active_tab == idx;
+                let selected = !self.bottom_inspector_active && self.console.active_tab == idx;
                 if ui.selectable_label(selected, &tab.title).clicked() {
                     self.console.active_tab = idx;
+                    self.bottom_inspector_active = false;
                 }
                 if ui.small_button("×").clicked() {
                     close_idx = Some(idx);
@@ -2368,21 +2543,40 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
             ui.menu_button("+ ▾", |ui| {
                 if ui.button("🦀 DeDex CLI").clicked() {
                     self.console.add_tab(TerminalKind::DedexCli);
+                    self.bottom_inspector_active = false;
                     ui.close_menu();
                 }
                 if ui.button("⬛ Command Prompt (CMD)").clicked() {
                     self.console.add_tab(TerminalKind::Cmd);
+                    self.bottom_inspector_active = false;
                     ui.close_menu();
                 }
                 if ui.button("🔷 PowerShell").clicked() {
                     self.console.add_tab(TerminalKind::PowerShell);
+                    self.bottom_inspector_active = false;
                     ui.close_menu();
                 }
                 if ui.button("📱 ADB").clicked() {
                     self.console.add_tab(TerminalKind::AdbShell);
+                    self.bottom_inspector_active = false;
                     ui.close_menu();
                 }
             });
+            ui.separator();
+            for (rt, label) in [
+                (RightTab::SmaliAndCfg, "Smali / CFG"),
+                (RightTab::JniXrefs, "JNI Xrefs"),
+                (RightTab::ManifestAndHybrid, "Manifest"),
+                (RightTab::SecurityAudit, "Security"),
+                (RightTab::Reverification, "Reverify"),
+                (RightTab::Debug, "🐞 Debug"),
+            ] {
+                let active = self.bottom_inspector_active && self.right_tab == rt;
+                if ui.selectable_label(active, label).clicked() {
+                    self.right_tab = rt;
+                    self.bottom_inspector_active = true;
+                }
+            }
 
             // Window controls: [ 🗕 ] [ 🗖 ] [ ✖ ]
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2415,6 +2609,10 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
         });
 
         ui.separator();
+        if self.bottom_inspector_active {
+            self.render_inspector_body(ui);
+            return;
+        }
         let mut run_cmd = false;
         if let Some(tab) = self.console.tabs.get_mut(self.console.active_tab) {
             let avail = ui.available_height() - 26.0;
@@ -2672,9 +2870,9 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
         }
     }
 
-    fn render_inspector_contents(&mut self, ui: &mut egui::Ui) {
+    fn render_outline_contents(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.strong("Inspector");
+            ui.strong("Outline");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.small_button("✖").on_hover_text("Close").clicked() {
                     self.show_right_panel = false;
@@ -2699,15 +2897,64 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
                 }
             });
         });
-        ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.right_tab, RightTab::SmaliAndCfg, "Smali / CFG");
-            ui.selectable_value(&mut self.right_tab, RightTab::JniXrefs, "JNI Xrefs");
-            ui.selectable_value(&mut self.right_tab, RightTab::ManifestAndHybrid, "Manifest");
-            ui.selectable_value(&mut self.right_tab, RightTab::SecurityAudit, "Security");
-            ui.selectable_value(&mut self.right_tab, RightTab::Reverification, "Reverify");
-            ui.selectable_value(&mut self.right_tab, RightTab::Debug, "🐞 Debug");
-        });
         ui.separator();
+
+        if self.show_welcome_page {
+            ui.small("Open a Dalvik class or file to view its Eclipse-style Outline.");
+            return;
+        }
+
+        if let Some(tab) = self.open_tabs.get_mut(self.active_center_tab) {
+            match &mut tab.content {
+                EditorTabContent::DalvikClass {
+                    decompiled,
+                    selected_method_idx,
+                    show_full_file,
+                    ..
+                } => {
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(show_full_file, false, "Method View");
+                        ui.selectable_value(show_full_file, true, "Full Class (.java)");
+                    });
+                    ui.separator();
+                    egui::ScrollArea::vertical()
+                        .id_salt("outline_methods_scroll")
+                        .show(ui, |ui| {
+                            for (idx, m) in decompiled.methods.iter().enumerate() {
+                                let badge =
+                                    StatusBadge::from_status(m.tier_used, m.verification_status);
+                                let (b_txt, b_col) = badge.label_and_color();
+                                let label = format!("{} [{}]", m.data.name, b_txt);
+                                let is_sel = !*show_full_file && *selected_method_idx == idx;
+                                if ui
+                                    .selectable_label(
+                                        is_sel,
+                                        egui::RichText::new(label).color(b_col),
+                                    )
+                                    .clicked()
+                                {
+                                    *selected_method_idx = idx;
+                                    *show_full_file = false;
+                                }
+                            }
+                        });
+                }
+                EditorTabContent::NativeOrFile {
+                    archive_path, code, ..
+                } => {
+                    let lang = SyntaxLanguage::from_path(archive_path);
+                    ui.strong(&tab.short_name);
+                    ui.small(format!("Path: {archive_path}"));
+                    ui.small(format!("Language: {lang:?}"));
+                    ui.small(format!("Lines: {}", code.lines().count().max(1)));
+                }
+            }
+        } else {
+            ui.small("Open a class or file to inspect its Outline.");
+        }
+    }
+
+    fn render_inspector_body(&mut self, ui: &mut egui::Ui) {
         let mut run_emu = false;
         egui::ScrollArea::vertical().show(ui, |ui| match self.right_tab {
             RightTab::SmaliAndCfg => {
@@ -3354,8 +3601,9 @@ impl eframe::App for DedexApp {
         while let Ok(report) = self.billing_rx.try_recv() {
             self.billing_report = report;
             self.status_progress = None;
-            self.show_right_panel = true;
-            self.right_minimized = false;
+            self.console.visible = true;
+            self.console.minimized = false;
+            self.bottom_inspector_active = true;
             self.right_tab = RightTab::SecurityAudit;
             self.status_msg = format!(
                 "Billing Audit: {} SDK(s), {} entitlement symbols, {} finding(s)",
@@ -3636,7 +3884,9 @@ impl eframe::App for DedexApp {
                         ui.close_menu();
                     }
                     if ui.button("🔗 Show JNI Xrefs").clicked() {
-                        self.show_right_panel = true;
+                        self.console.visible = true;
+                        self.console.minimized = false;
+                        self.bottom_inspector_active = true;
                         self.right_tab = RightTab::JniXrefs;
                         ui.close_menu();
                     }
@@ -3729,8 +3979,16 @@ impl eframe::App for DedexApp {
                         ui.close_menu();
                     }
                     ui.separator();
-                    if ui.button("🔨 Compile Exported Gradle Project").clicked() {
+                    if ui.button("🔨 One-Click Import & Rebuild").clicked() {
+                        self.one_click_import_and_rebuild();
+                        ui.close_menu();
+                    }
+                    if ui.button("🔨 Compile & Sign Gradle Project").clicked() {
                         self.run_gradle_build();
+                        ui.close_menu();
+                    }
+                    if ui.button("📦 Compile Maven Project (pom.xml)").clicked() {
+                        self.run_maven_build();
                         ui.close_menu();
                     }
                     if ui.button("🔏 Sign APK (Uber APK Signer)").clicked() {
@@ -3784,7 +4042,9 @@ impl eframe::App for DedexApp {
                         ui.close_menu();
                     }
                     if ui.button("🛡 Run Security Audit Playbook").clicked() {
-                        self.show_right_panel = true;
+                        self.console.visible = true;
+                        self.console.minimized = false;
+                        self.bottom_inspector_active = true;
                         self.right_tab = RightTab::SecurityAudit;
                         ui.close_menu();
                     }
@@ -3792,7 +4052,9 @@ impl eframe::App for DedexApp {
                         .button("📄 Inspect Manifest & Hybrid Frameworks")
                         .clicked()
                     {
-                        self.show_right_panel = true;
+                        self.console.visible = true;
+                        self.console.minimized = false;
+                        self.bottom_inspector_active = true;
                         self.right_tab = RightTab::ManifestAndHybrid;
                         ui.close_menu();
                     }
@@ -3943,6 +4205,15 @@ impl eframe::App for DedexApp {
                 }
                 if ui.button("🧪 Reverify (F5)").clicked() {
                     self.reverify_selected_method();
+                }
+                if ui
+                    .button("🔨 Import & Rebuild")
+                    .on_hover_text(
+                        "One-click: save edits, verify all library imports/classpath (Gradle & Maven), rebuild & sign APK",
+                    )
+                    .clicked()
+                {
+                    self.one_click_import_and_rebuild();
                 }
             });
         });
@@ -4215,7 +4486,7 @@ impl eframe::App for DedexApp {
                     .max_width(max_right)
                     .default_width(def_right)
                     .show(ctx, |ui| {
-                        self.render_inspector_contents(ui);
+                        self.render_outline_contents(ui);
                     });
             }
         }
@@ -4227,7 +4498,7 @@ impl eframe::App for DedexApp {
                 return;
             }
             if self.right_maximized && !self.center_maximized {
-                self.render_inspector_contents(ui);
+                self.render_outline_contents(ui);
                 return;
             }
             if self.console.visible && self.console.maximized && !self.center_maximized {
@@ -4566,12 +4837,9 @@ impl eframe::App for DedexApp {
                             {
                                 trigger_save_single = true;
                             }
-                            ui.separator();
-                            ui.selectable_value(show_full_file, false, "Method View");
-                            ui.selectable_value(show_full_file, true, "Full Class (.java)");
                         });
+                        ui.separator();
                         if *show_full_file {
-                            ui.separator();
                             render_highlighted_editor(
                                 ui,
                                 recompilable_java,
@@ -4581,37 +4849,17 @@ impl eframe::App for DedexApp {
                                 word_wrap,
                                 scroll_to_line,
                             );
-                        } else {
-                            ui.horizontal_wrapped(|ui| {
-                                for (idx, m) in decompiled.methods.iter().enumerate() {
-                                    let badge =
-                                        StatusBadge::from_status(m.tier_used, m.verification_status);
-                                    let (b_txt, b_col) = badge.label_and_color();
-                                    let label = format!("{} [{}]", m.data.name, b_txt);
-                                    if ui
-                                        .selectable_label(
-                                            *selected_method_idx == idx,
-                                            egui::RichText::new(label).color(b_col),
-                                        )
-                                        .clicked()
-                                    {
-                                        *selected_method_idx = idx;
-                                    }
-                                }
-                            });
-                            ui.separator();
-                            if let Some(m) = decompiled.methods.get(*selected_method_idx) {
-                                render_code_viewer(
-                                    ui,
-                                    &m.data.code,
-                                    "method.java",
-                                    dark_mode,
-                                    line_numbers,
-                                    word_wrap,
-                                    &find_query,
-                                    scroll_to_line,
-                                );
-                            }
+                        } else if let Some(m) = decompiled.methods.get(*selected_method_idx) {
+                            render_code_viewer(
+                                ui,
+                                &m.data.code,
+                                "method.java",
+                                dark_mode,
+                                line_numbers,
+                                word_wrap,
+                                &find_query,
+                                scroll_to_line,
+                            );
                         }
                     }
                     EditorTabContent::NativeOrFile {
