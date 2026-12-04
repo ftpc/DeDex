@@ -5,6 +5,7 @@ use std::process::Command;
 
 use dedex_core::{DedexError, Result, VerificationStatus};
 use dedex_dalvik_ir::{CmpOp, DecodedInsn, SsaId, SsaMethod, SsaRhs, SsaStmtKind};
+use dedex_dex::DexFile;
 use serde::{Deserialize, Serialize};
 
 use crate::emu::{eval_binop, DalvikMicroEmulator, EmuValue};
@@ -25,6 +26,27 @@ pub struct MethodReverifyResult {
     pub status: VerificationStatus,
     pub tests_run: usize,
     pub divergences: Vec<Divergence>,
+}
+
+/// Per-seed before-and-after comparison row (Original DEX vs. Lifted SSA vs. Compiled JVM `.class`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BeforeAfterSample {
+    pub seed: i64,
+    pub before_dex: String,
+    pub after_ssa: String,
+    pub after_jvm: Option<String>,
+    pub matched: bool,
+}
+
+/// Complete before-and-after behavioral equivalence report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BeforeAfterReport {
+    pub method_name: String,
+    pub verdict: String,
+    pub status: VerificationStatus,
+    pub compiler_available: bool,
+    pub samples: Vec<BeforeAfterSample>,
+    pub diagnostics: Option<String>,
 }
 
 /// Aggregate reverification report across a class or package.
@@ -68,6 +90,7 @@ impl SsaInterpreter {
         }
 
         let mut block_idx = 0usize;
+        let mut prev_block_idx: Option<usize> = None;
         let mut steps = 0usize;
 
         while let Some(block) = ssa.blocks.get(block_idx) {
@@ -83,7 +106,7 @@ impl SsaInterpreter {
 
                 match &stmt.kind {
                     SsaStmtKind::Assign { dst, rhs } => {
-                        let Some(val) = eval_rhs(&env, *dst, rhs) else {
+                        let Some(val) = eval_rhs(&env, *dst, rhs, prev_block_idx) else {
                             return Ok((None, true));
                         };
                         env.insert(*dst, val);
@@ -93,6 +116,7 @@ impl SsaInterpreter {
                     }
                     SsaStmtKind::Return(None) => return Ok((None, false)),
                     SsaStmtKind::Goto { target_block } => {
+                        prev_block_idx = Some(block_idx);
                         block_idx = *target_block;
                         jumped = true;
                         break;
@@ -117,6 +141,7 @@ impl SsaInterpreter {
                             CmpOp::Gt => va > vb,
                             CmpOp::Le => va <= vb,
                         };
+                        prev_block_idx = Some(block_idx);
                         block_idx = if taken {
                             *target_block
                         } else {
@@ -136,6 +161,7 @@ impl SsaInterpreter {
             }
             if !jumped {
                 if let Some(&next) = block.succs.first() {
+                    prev_block_idx = Some(block_idx);
                     block_idx = next;
                 } else {
                     break;
@@ -206,6 +232,227 @@ pub fn reverify_method_equivalence(
     }
 }
 
+/// Runs before-and-after equivalence verification:
+/// Original DEX bytecode (`DalvikMicroEmulator`) vs. Lifted SSA (`SsaInterpreter`)
+/// vs. optionally compiled & executed Java `.class` (`javac` + `java`).
+#[allow(clippy::too_many_arguments)]
+pub fn verify_before_and_after_java(
+    method_name: &str,
+    insns: &[DecodedInsn],
+    ssa: &SsaMethod,
+    dex: Option<&DexFile<'_>>,
+    first_param_reg: u16,
+    java_class_fqn: Option<&str>,
+    java_method_name: Option<&str>,
+    java_source: Option<&str>,
+) -> BeforeAfterReport {
+    let emu = DalvikMicroEmulator::default();
+    let interp = SsaInterpreter::default();
+    let seeds = [0i64, 1, -1, 42];
+
+    let param_ssa_ids: Vec<SsaId> = ssa
+        .blocks
+        .first()
+        .map(|b| {
+            b.stmts
+                .iter()
+                .filter_map(|s| match &s.kind {
+                    SsaStmtKind::Assign {
+                        dst,
+                        rhs: SsaRhs::Param { name, .. },
+                    } if name != "this" => Some(*dst),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let jvm_outputs = match (java_class_fqn, java_method_name, java_source) {
+        (Some(fqn), Some(mname), Some(src)) => run_java_harness(fqn, mname, src, &seeds),
+        _ => (false, None, None),
+    };
+    let compiler_available = jvm_outputs.0;
+    let jvm_vals = jvm_outputs.1;
+    let diagnostics = jvm_outputs.2;
+
+    let mut samples = Vec::new();
+    let mut any_unsupported = false;
+    let mut all_matched = true;
+
+    for (idx, &seed) in seeds.iter().enumerate() {
+        let orig = emu.execute_with_dex(insns, &[(first_param_reg, EmuValue::Int(seed))], dex);
+        let mut ssa_init = vec![(0, EmuValue::Int(seed))];
+        if let Some(&pid) = param_ssa_ids.first() {
+            ssa_init.push((pid, EmuValue::Int(seed)));
+        }
+        let lifted = interp.execute(ssa, &ssa_init);
+
+        let (before_dex, o_val, o_unsup) = match orig {
+            Ok(o) => (
+                format_emu_opt(&o.return_value),
+                o.return_value,
+                o.hit_unsupported,
+            ),
+            Err(e) => (format!("Err({e})"), None, true),
+        };
+        let (after_ssa, l_val, l_unsup) = match lifted {
+            Ok((v, u)) => (format_emu_opt(&v), v, u),
+            Err(e) => (format!("Err({e})"), None, true),
+        };
+        if o_unsup || l_unsup {
+            any_unsupported = true;
+        }
+        let after_jvm = jvm_vals.as_ref().and_then(|v| v.get(idx).cloned());
+        let ssa_ok = o_val == l_val;
+        let jvm_ok = after_jvm
+            .as_ref()
+            .is_none_or(|j| j == &before_dex || j == "void");
+        let matched = ssa_ok && jvm_ok;
+        if !matched {
+            all_matched = false;
+        }
+        samples.push(BeforeAfterSample {
+            seed,
+            before_dex,
+            after_ssa,
+            after_jvm,
+            matched,
+        });
+    }
+
+    let (status, verdict) = if all_matched && !any_unsupported {
+        if jvm_vals.is_some() {
+            (
+                VerificationStatus::Verified,
+                "Exact Match (DEX == SSA == JVM .class)".to_string(),
+            )
+        } else {
+            (
+                VerificationStatus::Verified,
+                "Exact Match (DEX == SSA)".to_string(),
+            )
+        }
+    } else if !all_matched {
+        (
+            VerificationStatus::Partial,
+            "Diverged (Before/After mismatch)".to_string(),
+        )
+    } else {
+        (
+            VerificationStatus::Partial,
+            "Partial (unsupported bytecode op)".to_string(),
+        )
+    };
+
+    BeforeAfterReport {
+        method_name: method_name.to_string(),
+        verdict,
+        status,
+        compiler_available,
+        samples,
+        diagnostics,
+    }
+}
+
+fn format_emu_opt(v: &Option<EmuValue>) -> String {
+    match v {
+        Some(EmuValue::Int(i)) => i.to_string(),
+        Some(EmuValue::Str(s)) => format!("\"{s}\""),
+        Some(EmuValue::Null) => "null".to_string(),
+        None => "void".to_string(),
+    }
+}
+
+fn run_java_harness(
+    class_fqn: &str,
+    method_name: &str,
+    java_source: &str,
+    seeds: &[i64],
+) -> (bool, Option<Vec<String>>, Option<String>) {
+    if Command::new("javac").arg("-version").output().is_err()
+        || Command::new("java").arg("-version").output().is_err()
+    {
+        return (false, None, None);
+    }
+    let tmp_dir = std::env::temp_dir().join(format!("dedex_reverify_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    if std::fs::create_dir_all(&tmp_dir).is_err() {
+        return (true, None, Some("Failed to create temp dir".to_string()));
+    }
+    let clean_fqn = class_fqn.replace('$', "_");
+    let rel_java = format!("{}.java", clean_fqn.replace('.', "/"));
+    let src_path = tmp_dir.join(&rel_java);
+    if let Some(p) = src_path.parent() {
+        let _ = std::fs::create_dir_all(p);
+    }
+    if std::fs::write(&src_path, java_source).is_err() {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return (true, None, Some("Failed to write Java source".to_string()));
+    }
+    let seed_list = seeds
+        .iter()
+        .map(|s| s.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let harness = format!(
+        "public class _DedexHarness {{\n\
+             public static void main(String[] args) throws Exception {{\n\
+                 int[] seeds = new int[] {{ {seed_list} }};\n\
+                 for (int s : seeds) {{\n\
+                     try {{\n\
+                         Object res = {clean_fqn}.{method_name}(s);\n\
+                         System.out.println(String.valueOf(res));\n\
+                     }} catch (Throwable t) {{\n\
+                         System.out.println(\"ERR:\" + t.getClass().getSimpleName());\n\
+                     }}\n\
+                 }}\n\
+             }}\n\
+         }}\n"
+    );
+    let harness_path = tmp_dir.join("_DedexHarness.java");
+    if std::fs::write(&harness_path, harness).is_err() {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return (true, None, Some("Failed to write harness".to_string()));
+    }
+    let compile = Command::new("javac")
+        .arg("-d")
+        .arg(&tmp_dir)
+        .arg(&src_path)
+        .arg(&harness_path)
+        .output();
+    let Ok(comp_out) = compile else {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return (true, None, Some("javac invocation failed".to_string()));
+    };
+    if !comp_out.status.success() {
+        let err = String::from_utf8_lossy(&comp_out.stderr).into_owned();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return (true, None, Some(err));
+    }
+    let run = Command::new("java")
+        .arg("-Xmx128m")
+        .arg("-cp")
+        .arg(&tmp_dir)
+        .arg("_DedexHarness")
+        .output();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    match run {
+        Ok(out) if out.status.success() => {
+            let lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(|l| l.trim().to_string())
+                .collect();
+            (true, Some(lines), None)
+        }
+        Ok(out) => (
+            true,
+            None,
+            Some(String::from_utf8_lossy(&out.stderr).into_owned()),
+        ),
+        Err(e) => (true, None, Some(e.to_string())),
+    }
+}
+
 /// Optionally invokes `javac` on emitted Java source to verify recompilability.
 pub fn check_javac_recompilable(
     java_filename: &str,
@@ -243,7 +490,12 @@ pub fn check_javac_recompilable(
     }
 }
 
-fn eval_rhs(env: &HashMap<SsaId, EmuValue>, dst: SsaId, rhs: &SsaRhs) -> Option<EmuValue> {
+fn eval_rhs(
+    env: &HashMap<SsaId, EmuValue>,
+    dst: SsaId,
+    rhs: &SsaRhs,
+    prev_block: Option<usize>,
+) -> Option<EmuValue> {
     match rhs {
         SsaRhs::Var(id) => Some(env.get(id).cloned().unwrap_or(EmuValue::Int(0))),
         SsaRhs::IntConst(v, _) => Some(EmuValue::Int(*v)),
@@ -276,6 +528,16 @@ fn eval_rhs(env: &HashMap<SsaId, EmuValue>, dst: SsaId, rhs: &SsaRhs) -> Option<
             Some(EmuValue::Int(res))
         }
         SsaRhs::Param { .. } => Some(env.get(&dst).cloned().unwrap_or(EmuValue::Int(0))),
+        SsaRhs::Phi(incoming) => {
+            if let Some(pb) = prev_block {
+                if let Some((_, id)) = incoming.iter().find(|(b, _)| *b == pb) {
+                    return Some(env.get(id).cloned().unwrap_or(EmuValue::Int(0)));
+                }
+            }
+            incoming
+                .first()
+                .map(|(_, id)| env.get(id).cloned().unwrap_or(EmuValue::Int(0)))
+        }
         _ => None,
     }
 }

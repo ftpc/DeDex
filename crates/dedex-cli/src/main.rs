@@ -345,9 +345,9 @@ fn cmd_reverify(
                         .unwrap_or_else(|_| format!("method_{}", m.method_idx));
                     let res = reverify_method_equivalence(&m_name, &insns, &ssa);
                     report.total_methods += 1;
-                    if res.divergences.is_empty() {
+                    if res.status == dedex_core::VerificationStatus::Verified {
                         report.verified_methods += 1;
-                    } else {
+                    } else if !res.divergences.is_empty() {
                         report.diverged_methods += 1;
                     }
                     report.results.push(res);

@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use dedex_core::{DedexError, Result};
 use dedex_dalvik_ir::{CmpOp, DecodedInsn, InsnKind};
+use dedex_dex::DexFile;
 use serde::{Deserialize, Serialize};
 
 /// Sandboxed register value.
@@ -46,6 +47,16 @@ impl DalvikMicroEmulator {
         &self,
         insns: &[DecodedInsn],
         initial_regs: &[(u16, EmuValue)],
+    ) -> Result<EmuOutcome> {
+        self.execute_with_dex(insns, initial_regs, None)
+    }
+
+    /// Executes a decoded Dalvik instruction slice with optional `DexFile` string resolution.
+    pub fn execute_with_dex(
+        &self,
+        insns: &[DecodedInsn],
+        initial_regs: &[(u16, EmuValue)],
+        dex: Option<&DexFile<'_>>,
     ) -> Result<EmuOutcome> {
         let mut regs: HashMap<u16, EmuValue> = HashMap::new();
         for (r, v) in initial_regs {
@@ -92,7 +103,9 @@ impl DalvikMicroEmulator {
                     pc_idx += 1;
                 }
                 InsnKind::ConstString { dst, string_idx } => {
-                    let s = format!("str#{string_idx}");
+                    let s = dex
+                        .and_then(|d| d.string(*string_idx).ok())
+                        .unwrap_or_else(|| format!("str#{string_idx}"));
                     unfolded_strings.push(s.clone());
                     regs.insert(*dst, EmuValue::Str(s));
                     pc_idx += 1;

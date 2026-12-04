@@ -8,8 +8,9 @@ pub mod reverify;
 pub use emu::{DalvikMicroEmulator, EmuOutcome, EmuValue};
 pub use healer::verify_and_heal_method;
 pub use reverify::{
-    check_javac_recompilable, reverify_method_equivalence, Divergence, MethodReverifyResult,
-    ReverificationReport, SsaInterpreter,
+    check_javac_recompilable, reverify_method_equivalence, verify_before_and_after_java,
+    BeforeAfterReport, BeforeAfterSample, Divergence, MethodReverifyResult, ReverificationReport,
+    SsaInterpreter,
 };
 
 #[cfg(test)]
@@ -66,5 +67,26 @@ mod tests {
         let ssa = lift_to_ssa(&cfg, &dex);
         let res = reverify_method_equivalence("callExternal()", &insns, &ssa);
         assert_eq!(res.status, VerificationStatus::Partial);
+    }
+
+    #[test]
+    fn test_before_and_after_equivalence_report() {
+        // add-int/lit8 v0, v0, 7; return v0
+        let words = [0x00d8u16, 0x0700u16, 0x000fu16];
+        let insns = decode_instructions(&words, 100);
+        let cfg = ControlFlowGraph::build(&insns, &[], &BudgetConfig::default()).expect("cfg");
+        let mut min_dex = vec![0u8; 112];
+        min_dex[0..8].copy_from_slice(b"dex\n039\0");
+        min_dex[32..36].copy_from_slice(&112u32.to_le_bytes());
+        min_dex[40..44].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        let dex = DexFile::parse(&min_dex).expect("dex");
+        let ssa = lift_to_ssa(&cfg, &dex);
+        let ba =
+            verify_before_and_after_java("addSeven", &insns, &ssa, Some(&dex), 0, None, None, None);
+        assert_eq!(ba.status, VerificationStatus::Verified);
+        assert_eq!(ba.samples.len(), 4);
+        assert!(ba.samples.iter().all(|s| s.matched));
+        assert_eq!(ba.samples[0].before_dex, "7");
+        assert_eq!(ba.samples[0].after_ssa, "7");
     }
 }

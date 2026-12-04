@@ -17,7 +17,9 @@ pub use cfg::{BasicBlock, ControlFlowGraph};
 pub use decoder::{decode_instructions, CmpOp, DecodedInsn, InsnKind, InvokeKind};
 pub use kotlin_sugar::{detect_class_sugar, SugarPattern};
 pub use recompilable::emit_recompilable_java_unit;
-pub use ssa::{lift_to_ssa, SsaBlock, SsaId, SsaMethod, SsaRhs, SsaStmt, SsaStmtKind};
+pub use ssa::{
+    lift_to_ssa, lift_to_ssa_with_params, SsaBlock, SsaId, SsaMethod, SsaRhs, SsaStmt, SsaStmtKind,
+};
 pub use structurer::{structure_ssa_regions, StructuredRegion};
 pub use type_solver::{solve_types, TypeSolveResult};
 

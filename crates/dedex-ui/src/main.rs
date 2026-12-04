@@ -22,7 +22,7 @@ use dedex_core::{
     SymbolIndex, Tier, VerificationStatus,
 };
 use dedex_dalvik_ir::{
-    decode_instructions, decompile_class, emit_recompilable_java_unit, lift_to_ssa,
+    decode_instructions, decompile_class, emit_recompilable_java_unit, lift_to_ssa_with_params,
     ControlFlowGraph, DecompiledClass,
 };
 use dedex_dex::{extract_embedded_dex_slices, DexFile, ProguardMapping};
@@ -34,8 +34,8 @@ use dedex_native::{
     NativeFunctionHir,
 };
 use dedex_verify::{
-    reverify_method_equivalence, verify_and_heal_method, DalvikMicroEmulator, EmuValue,
-    MethodReverifyResult,
+    reverify_method_equivalence, verify_and_heal_method, verify_before_and_after_java,
+    BeforeAfterReport, DalvikMicroEmulator, EmuValue, MethodReverifyResult,
 };
 use dialogs::{
     installed_decompilers, show_dialog, ActiveDialog, KeystoreConfig, MarketplaceAction,
@@ -547,6 +547,7 @@ pub struct DedexApp {
     open_tabs: Vec<OpenClassTab>,
     active_center_tab: usize,
     last_reverify: Option<MethodReverifyResult>,
+    last_before_after: Option<BeforeAfterReport>,
     emu_seed_input: String,
     last_emu_output: Option<(String, String, usize, Vec<String>, bool)>,
     left_tab: LeftTab,
@@ -630,6 +631,7 @@ impl Default for DedexApp {
             open_tabs: Vec::new(),
             active_center_tab: 0,
             last_reverify: None,
+            last_before_after: None,
             emu_seed_input: "0".to_string(),
             last_emu_output: None,
             left_tab: LeftTab::ProjectExplorer,
@@ -1424,10 +1426,12 @@ impl DedexApp {
         let Some(tab) = self.active_tab().cloned() else {
             return;
         };
-        let Some((_, _, m_idx)) = tab.dalvik_parts() else {
+        let Some((decompiled, recomp_java, m_idx)) = tab.dalvik_parts() else {
             self.status_msg = "Reverification applies to Dalvik class methods.".to_string();
             return;
         };
+        let java_cls_name = decompiled.java_name.clone();
+        let recomp_java_owned = recomp_java.to_string();
         let desc = tab.descriptor;
         let budget = self.current_budget();
         for raw in self.loaded_dex_buffers.iter() {
@@ -1446,20 +1450,46 @@ impl DedexApp {
                                     if let Ok(cfg) = ControlFlowGraph::build_with_code_item(
                                         &insns, &code_item, &budget,
                                     ) {
-                                        let ssa = lift_to_ssa(&cfg, &dex);
+                                        let ssa = lift_to_ssa_with_params(
+                                            &cfg,
+                                            &dex,
+                                            Some(&code_item),
+                                            Some(m),
+                                        );
                                         let name = dex
                                             .method_ref(m.method_idx)
                                             .map(|r| r.name)
                                             .unwrap_or_else(|_| "method".to_string());
                                         let res = reverify_method_equivalence(&name, &insns, &ssa);
+                                        let first_param = code_item
+                                            .registers_size
+                                            .saturating_sub(code_item.ins_size);
+                                        let is_static =
+                                            m.access_flags.has(dedex_core::AccessFlags::STATIC);
+                                        let ba = verify_before_and_after_java(
+                                            &name,
+                                            &insns,
+                                            &ssa,
+                                            Some(&dex),
+                                            first_param,
+                                            if is_static {
+                                                Some(java_cls_name.as_str())
+                                            } else {
+                                                None
+                                            },
+                                            if is_static { Some(name.as_str()) } else { None },
+                                            if is_static {
+                                                Some(recomp_java_owned.as_str())
+                                            } else {
+                                                None
+                                            },
+                                        );
                                         self.status_msg = format!(
-                                            "Reverified '{}': {:?} ({} seeds, {} divergences)",
-                                            res.method_name,
-                                            res.status,
-                                            res.tests_run,
-                                            res.divergences.len()
+                                            "Reverified '{}': {}",
+                                            ba.method_name, ba.verdict
                                         );
                                         self.last_reverify = Some(res);
+                                        self.last_before_after = Some(ba);
                                         self.right_tab = RightTab::Reverification;
                                     }
                                 }
@@ -2683,7 +2713,53 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
                 }
             }
             RightTab::Reverification => {
-                if let Some(rev) = &self.last_reverify {
+                if let Some(ba) = &self.last_before_after {
+                    ui.strong(format!("Method: {}", ba.method_name));
+                    let v_color = if ba.status == VerificationStatus::Verified {
+                        egui::Color32::from_rgb(80, 200, 120)
+                    } else {
+                        egui::Color32::from_rgb(235, 185, 65)
+                    };
+                    ui.colored_label(v_color, &ba.verdict);
+                    ui.small(format!(
+                        "JDK javac/java available: {}",
+                        if ba.compiler_available { "Yes" } else { "No (DEX vs SSA only)" }
+                    ));
+                    ui.separator();
+                    egui::Grid::new("reverify_ba_grid")
+                        .striped(true)
+                        .show(ui, |ui| {
+                            ui.strong("Seed");
+                            ui.strong("Before (DEX)");
+                            ui.strong("After (SSA)");
+                            ui.strong("After (JVM)");
+                            ui.strong("Match");
+                            ui.end_row();
+                            for row in &ba.samples {
+                                ui.monospace(row.seed.to_string());
+                                ui.monospace(&row.before_dex);
+                                ui.monospace(&row.after_ssa);
+                                ui.monospace(row.after_jvm.as_deref().unwrap_or("—"));
+                                if row.matched {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(80, 200, 120),
+                                        "✓",
+                                    );
+                                } else {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(220, 80, 80),
+                                        "✗",
+                                    );
+                                }
+                                ui.end_row();
+                            }
+                        });
+                    if let Some(diag) = &ba.diagnostics {
+                        ui.separator();
+                        ui.small("Compiler / Harness Diagnostics:");
+                        ui.monospace(diag);
+                    }
+                } else if let Some(rev) = &self.last_reverify {
                     ui.strong(format!("Method: {}", rev.method_name));
                     ui.label(format!(
                         "Status: {:?} | Seeds Run: {}",
@@ -2691,7 +2767,7 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
                     ));
                     ui.label(format!("Divergences: {}", rev.divergences.len()));
                 } else {
-                    ui.label("Select a method and press F5 (or click Reverify) to run differential Bytecode vs SSA IR equivalence.");
+                    ui.label("Select a method and press F5 (or click Reverify) to run Before (DEX) vs After (SSA / JVM) equivalence.");
                 }
             }
         });
