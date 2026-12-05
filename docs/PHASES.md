@@ -51,5 +51,5 @@
   * `dedex` CLI (`info`, `decomp`, `search`, `native`, `jni-xrefs`, `verify`, `reverify`, `learn`, `agent`, `mcp`).
   * `dedex mcp` stdio JSON-RPC 2.0 server exposing 8 evidence-backed tools.
   * `dedex agent` autonomous triage with OWASP MASVS, MITRE Mobile, and native `.rodata` CVE/secret scanning.
-  * `dedex-ui` standalone `egui` IDE (multi-tab Java/Kotlin editor with VS Code Dark+/Light+ syntax highlighting, Project Explorer, Windows File Explorer picker, Drag & Drop, DeDex/Gradle Project Import/Export, ADB & Gradle Build menu, and resizable/maximizable multi-tab Terminal for `DeDex CLI`, `CMD`, `PowerShell`, and `ADB`).
+  * `dedex-ui` standalone `egui` IDE (multi-tab Java/Kotlin editor with Dark+/Light+ syntax highlighting, Project Explorer, Windows File Explorer picker, Drag & Drop, DeDex/Gradle Project Import/Export, ADB & Gradle Build menu, and resizable/maximizable multi-tab Terminal for `DeDex CLI`, `CMD`, `PowerShell`, and `ADB`).
   * `dedex-plugin` capability-gated plugin registry + optional `PyO3` (`python` feature) native Python module for **RAA**.

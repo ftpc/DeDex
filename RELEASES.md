@@ -4,13 +4,13 @@
   <img src="images/DeDex%20Neon%20Android%20Decompiler%20Banner.png" alt="DeDex Neon Android Decompiler Banner" width="740" />
 </p>
 
-## v0.1.2 (Notepad++ Search Dialog, Step Debugger, Eclipse Outline, Gradle + Maven & One-Click Rebuild)
+## v0.1.2 (Floating Search Dialog, Step Debugger, Right Outline, Gradle + Maven & One-Click Rebuild)
 
 - **Floating Search, Replace & Mark Dialog (`dedex-ui`):**
-  - Added a Notepad++-style floating dialog (`Ctrl+F` / `Ctrl+H`) with 5 tabs (**Find**, **Replace**, **Find in Files**, **Find in Projects**, **Mark**), **Normal / Extended (`\n`, `\r`, `\t`, `\0`, `\x...`) / Regular Expression** (`. matches newline`) modes, **Transparency** (`On losing focus` / `Always`), collapsible `^` / `v` compact mode, and clickable results.
-  - Added **Go to Line (`Ctrl+G`)**, editor tab right-click menu (**Close**, **Close Others**, **Close All**), and VS Code-style status bar (`Ln | chars | UTF-8 | language`).
-- **Eclipse-Style Right Outline & Unified Bottom Panel (`dedex-ui`):**
-  - Moved **Method View | Full Class (.java)** and the method list into an Eclipse-style **Outline** panel on the right, and moved **Smali / CFG**, **JNI Xrefs**, **Manifest**, **Security**, **Reverify**, and **🐞 Debug** into the bottom panel alongside the terminal tabs (`DeDex CLI`, `CMD`, `PowerShell`, `ADB` with VS Code-style working-directory prompts).
+  - Added a floating search dialog (`Ctrl+F` / `Ctrl+H`) with 5 tabs (**Find**, **Replace**, **Find in Files**, **Find in Projects**, **Mark**), **Normal / Extended (`\n`, `\r`, `\t`, `\0`, `\x...`) / Regular Expression** (`. matches newline`) modes, **Transparency** (`On losing focus` / `Always`), collapsible `^` / `v` compact mode, and clickable results.
+  - Added **Go to Line (`Ctrl+G`)**, editor tab right-click menu (**Close**, **Close Others**, **Close All**), and an IDE status bar (`Ln | chars | UTF-8 | language`).
+- **Right Outline & Unified Bottom Panel (`dedex-ui`):**
+  - Moved **Method View | Full Class (.java)** and the method list into a dedicated **Outline** panel on the right, and moved **Smali / CFG**, **JNI Xrefs**, **Manifest**, **Security**, **Reverify**, and **🐞 Debug** into the bottom panel alongside the terminal tabs (`DeDex CLI`, `CMD`, `PowerShell`, `ADB` with working-directory prompts).
 - **Dalvik Step Debugger & Live ADB/JDWP (`dedex-verify`, `dedex-ui`):**
   - Added `DebugStep` and `DalvikMicroEmulator::execute_with_dex_trace` in `dedex-verify` plus the **🐞 Debug** tab with **Start (`F6`)**, **Step (`F10`)**, **Step Back**, **Continue**, **Stop**, hex/click breakpoints, live `v0..vN` register inspector, and **ADB JDWP** (`adb jdwp`, `adb forward`, `am start -D`).
 - **Library Import Verification, Gradle + Maven & One-Click Rebuild (`dedex-ui`):**
@@ -38,7 +38,7 @@
   - Added `SandboxHeap` / `SsaHeap` support for arrays, objects, fields, `CheckCast`, `InstanceOf`, `Phi`, and real `DexFile` string resolution.
 - **Container, JNI, Hybrid, MCP & IDE Reliability (`dedex-container`, `dedex-jni`, `dedex-hybrid`, `dedex-mcp`, `dedex-ui`):**
   - Added `open_package_entries` with recursive nested-`.apk` extraction for `.xapk`/`.apks`/`.apkm`, `.aab` manifest `debuggable`/`allowBackup`/`xml_text` reconstruction, unified `load_mcp_bundle` across all 9 MCP tools, and `JNINativeMethod` table scanning for `RegisterNatives`.
-  - Added async O(1) class/SO decompilation, bottom-right live progress bar, VS Code-style viewers (`.csv` table/raw, `.html`, `.xml`, `.json`, `.class`, `.txt`), JNI Xrefs filtering + Split APK `.so` loader, APK signature `SHA-256`/`SHA-1`/`MD5` fingerprints, and async Terminal & Billing Audit (`31/31` unit tests passing, `0` clippy warnings).
+  - Added async O(1) class/SO decompilation, bottom-right live progress bar, built-in structured viewers (`.csv` table/raw, `.html`, `.xml`, `.json`, `.class`, `.txt`), JNI Xrefs filtering + Split APK `.so` loader, APK signature `SHA-256`/`SHA-1`/`MD5` fingerprints, and async Terminal & Billing Audit (`31/31` unit tests passing, `0` clippy warnings).
 
 - **Dalvik, CDEX & IR Accuracy (`dedex-dex`, `dedex-dalvik-ir`, `dedex-core`):**
   - Wired Compact DEX (`cdex`) `code_item` preheader decoding, `debug_info_item` header parsing, 6-byte CESU-8 surrogate decoding, `@kotlin.Metadata` `BitEncoding` unpacking, and overload-safe `ProguardMapping::retrace_method_with_params`.
@@ -91,7 +91,7 @@ cargo build --release -p dedex-cli -p dedex-ui
 
 #### 4. Delivery Surfaces (`dedex-cli`, `dedex-ui`, `dedex-mcp`, `dedex-agent`, `dedex-plugin`)
 - **`dedex` CLI:** `info`, `decomp`, `search`, `native`, `jni-xrefs`, `verify`, `reverify`, `learn`, `agent`, `mcp` (with `--json` support).
-- **`dedex-ui` Desktop IDE:** Multi-tab decompiled code viewer with VS Code Dark+/Light+ syntax highlighting, Project Explorer, Windows File Explorer picker, Drag & Drop, DeDex/Gradle Project Import & Export, Android ADB & Gradle Build menu, and a resizable/maximizable multi-tab Terminal (`DeDex CLI`, `CMD`, `PowerShell`, `ADB`).
+- **`dedex-ui` Desktop IDE:** Multi-tab decompiled code viewer with Dark+/Light+ syntax highlighting, Project Explorer, Windows File Explorer picker, Drag & Drop, DeDex/Gradle Project Import & Export, Android ADB & Gradle Build menu, and a resizable/maximizable multi-tab Terminal (`DeDex CLI`, `CMD`, `PowerShell`, `ADB`).
 - **`dedex mcp`:** Stdio JSON-RPC 2.0 server exposing 8 evidence-backed Android RE tools.
 - **`dedex agent`:** Autonomous triage with OWASP MASVS, MITRE Mobile, and native `.rodata` CVE/secret scanning.
 - **`dedex-plugin`:** Capability-gated `DecryptorPlugin` registry and optional `PyO3` (`python` feature) native Python module for RAA integration.
