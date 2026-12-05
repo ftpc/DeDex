@@ -1,6 +1,7 @@
 //! Zero-copy DEX (035-041), CDEX, VDEX, OAT, and @kotlin.Metadata parser.
 #![forbid(unsafe_code)]
 
+pub mod annotations;
 pub mod cdex;
 pub mod dex;
 pub mod kotlin;
@@ -8,6 +9,10 @@ pub mod leb128;
 pub mod proguard;
 pub mod vdex_oat;
 
+pub use annotations::{
+    extract_generic_signature, extract_kotlin_metadata, CallSiteInfo, ClassAnnotations, DebugInfo,
+    DebugLocalVar, DexAnnotation, EncodedValue, MethodHandleInfo,
+};
 pub use cdex::{unquicken_opcode_name, CdexHeaderExt};
 
 pub use dex::{
@@ -81,5 +86,51 @@ mod tests {
         assert_eq!(hdr.ins_size, 1);
         assert_eq!(hdr.insns_size, 2);
         assert_eq!(hdr.insns_start, 4);
+    }
+
+    #[test]
+    fn test_extract_signature_and_kotlin_metadata() {
+        let anns = vec![
+            DexAnnotation {
+                visibility: 2,
+                type_desc: "Ldalvik/annotation/Signature;".to_string(),
+                elements: vec![(
+                    "value".to_string(),
+                    EncodedValue::Array(vec![
+                        EncodedValue::String("Ljava/util/List<".to_string()),
+                        EncodedValue::String("Ljava/lang/String;>;".to_string()),
+                    ]),
+                )],
+            },
+            DexAnnotation {
+                visibility: 1,
+                type_desc: "Lkotlin/Metadata;".to_string(),
+                elements: vec![
+                    ("k".to_string(), EncodedValue::Int(1)),
+                    (
+                        "mv".to_string(),
+                        EncodedValue::Array(vec![
+                            EncodedValue::Int(1),
+                            EncodedValue::Int(9),
+                            EncodedValue::Int(0),
+                        ]),
+                    ),
+                    (
+                        "d2".to_string(),
+                        EncodedValue::Array(vec![EncodedValue::String(
+                            "Lcom/example/User;".to_string(),
+                        )]),
+                    ),
+                ],
+            },
+        ];
+        assert_eq!(
+            extract_generic_signature(&anns).as_deref(),
+            Some("Ljava/util/List<Ljava/lang/String;>;")
+        );
+        let km = extract_kotlin_metadata(&anns).expect("kotlin metadata");
+        assert_eq!(KotlinMetadataKind::from(km.kind), KotlinMetadataKind::Class);
+        assert_eq!(km.metadata_version, vec![1, 9, 0]);
+        assert_eq!(km.data2, vec!["Lcom/example/User;"]);
     }
 }

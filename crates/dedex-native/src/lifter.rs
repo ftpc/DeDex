@@ -1,5 +1,7 @@
 //! Semantics-first Native Lifter: P-code -> NIR -> HIR -> C pseudocode.
 
+use std::collections::{BTreeSet, HashMap};
+
 use dedex_core::{
     run_isolated, Assumption, AssumptionKind, BudgetConfig, DecompiledArtifact, EvidenceOffset,
     Tier, VerificationStatus,
@@ -200,19 +202,48 @@ fn lift_symbol_internal(
                         code_slice[i * 4 + 3],
                     ]);
                     let pc = sym.addr + (i as u64) * 4;
-                    let op = if deep_mode {
+                    let mut op = if deep_mode {
                         lift_aarch64_word_deep(pc, word)
                     } else {
                         lift_aarch64_word(pc, word)
                     };
+                    if let NirOp::Call { target } = &mut op {
+                        if let Some(hex) = target.strip_prefix("sub_") {
+                            if let Ok(addr) = u64::from_str_radix(hex, 16) {
+                                if let Some(callee) = elf
+                                    .dynamic_symbols
+                                    .iter()
+                                    .find(|s| s.addr == addr && !s.name.is_empty())
+                                {
+                                    *target = callee.name.clone();
+                                }
+                            }
+                        }
+                    }
                     if let NirOp::Branch { target, .. } = &op {
                         branch_targets.insert(*target);
                     }
                     decoded_arm64.push((pc, op));
                 }
+                let mut adrp_pages: HashMap<String, i64> = HashMap::new();
                 for (pc, op) in decoded_arm64 {
                     if branch_targets.contains(&pc) && !matches!(op, NirOp::Ret) {
                         c_body.push_str(&format!("  loc_{pc:x}:\n"));
+                    }
+                    if let NirOp::MovImm { dst, imm } = &op {
+                        if *imm != 0 && (*imm & 0xfff) == 0 {
+                            adrp_pages.insert(dst.clone(), *imm);
+                        }
+                    } else if let NirOp::Add { dst: _, lhs, rhs } = &op {
+                        if let (Some(&page), Ok(off)) = (adrp_pages.get(lhs), rhs.parse::<i64>()) {
+                            let vaddr = page.wrapping_add(off) as u64;
+                            if let Some(s) = read_rodata_cstr(elf, vaddr) {
+                                c_body.push_str(&format!(
+                                    "    /* .rodata @ {vaddr:#x}: \"{}\" */\n",
+                                    s.escape_default()
+                                ));
+                            }
+                        }
                     }
                     match &op {
                         NirOp::Ret => {
@@ -354,6 +385,57 @@ fn lift_symbol_internal(
                                 text: "pop rbp".to_string(),
                             });
                             i += 1;
+                        }
+                        0x48 if deep_mode
+                            && i + 3 <= code_slice.len()
+                            && code_slice[i + 1] == 0x89
+                            && code_slice[i + 2] == 0xe5 =>
+                        {
+                            c_body.push_str("    rbp = rsp;\n");
+                            nir_ops.push(NirOp::MovReg {
+                                dst: "rbp".to_string(),
+                                src: "rsp".to_string(),
+                            });
+                            i += 3;
+                        }
+                        0x48 if deep_mode
+                            && i + 4 <= code_slice.len()
+                            && code_slice[i + 1] == 0x83
+                            && code_slice[i + 2] == 0xec =>
+                        {
+                            let imm = i64::from(code_slice[i + 3]);
+                            c_body.push_str(&format!("    rsp -= {imm};\n"));
+                            nir_ops.push(NirOp::Sub {
+                                dst: "rsp".to_string(),
+                                lhs: "rsp".to_string(),
+                                rhs: imm.to_string(),
+                            });
+                            i += 4;
+                        }
+                        0x48 if deep_mode
+                            && i + 4 <= code_slice.len()
+                            && code_slice[i + 1] == 0x83
+                            && code_slice[i + 2] == 0xc4 =>
+                        {
+                            let imm = i64::from(code_slice[i + 3]);
+                            c_body.push_str(&format!("    rsp += {imm};\n"));
+                            nir_ops.push(NirOp::Add {
+                                dst: "rsp".to_string(),
+                                lhs: "rsp".to_string(),
+                                rhs: imm.to_string(),
+                            });
+                            i += 4;
+                        }
+                        0x74 | 0x75 if deep_mode && i + 2 <= code_slice.len() => {
+                            let rel = code_slice[i + 1] as i8;
+                            let target = (pc as i64 + 2 + rel as i64) as u64;
+                            let cond = if b == 0x74 { "zf == 1" } else { "zf == 0" };
+                            c_body.push_str(&format!("    if ({cond}) goto loc_{target:x};\n"));
+                            nir_ops.push(NirOp::Branch {
+                                cond: Some(cond.to_string()),
+                                target,
+                            });
+                            i += 2;
                         }
                         0x48 if deep_mode
                             && i + 3 <= code_slice.len()
@@ -850,6 +932,7 @@ pub fn emit_recompilable_c_unit(
     let is_void_return = sig_ret == "void" || sig_ret.ends_with(" void");
     let ret_reg = default_ret_reg(hir.abi);
     let (regs, _) = collect_c_regs_and_calls(hir);
+    let stack_locals = collect_stack_locals(hir);
 
     let mut out = String::new();
     out.push_str(&format!(
@@ -860,6 +943,9 @@ pub fn emit_recompilable_c_unit(
     out.push_str("    (void)0;\n");
     for reg in &regs {
         out.push_str(&format!("    int64_t {reg} = 0;\n"));
+    }
+    for local in &stack_locals {
+        out.push_str(&format!("    int64_t {local} = 0;\n"));
     }
 
     let mut has_return = false;
@@ -921,10 +1007,14 @@ pub fn emit_recompilable_c_unit(
                 width_bytes,
             } => {
                 let d = sanitize_c_identifier(dst);
-                let b = sanitize_c_identifier(base);
-                out.push_str(&format!(
-                    "    /* load{width_bytes} */ {d} = (int64_t)({b} + {offset});\n"
-                ));
+                if let Some(local) = stack_local_name(base, *offset) {
+                    out.push_str(&format!("    {d} = {local}; /* load{width_bytes} */\n"));
+                } else {
+                    let b = sanitize_c_identifier(base);
+                    out.push_str(&format!(
+                        "    /* load{width_bytes} */ {d} = (int64_t)({b} + {offset});\n"
+                    ));
+                }
             }
             NirOp::Store {
                 src,
@@ -933,10 +1023,14 @@ pub fn emit_recompilable_c_unit(
                 width_bytes,
             } => {
                 let s = sanitize_c_identifier(src);
-                let b = sanitize_c_identifier(base);
-                out.push_str(&format!(
-                    "    /* store{width_bytes}: *({b} + {offset}) = {s} */\n"
-                ));
+                if let Some(local) = stack_local_name(base, *offset) {
+                    out.push_str(&format!("    {local} = {s}; /* store{width_bytes} */\n"));
+                } else {
+                    let b = sanitize_c_identifier(base);
+                    out.push_str(&format!(
+                        "    /* store{width_bytes}: *({b} + {offset}) = {s} */\n"
+                    ));
+                }
             }
             NirOp::Cmp { lhs, rhs } => {
                 out.push_str(&format!("    /* cmp {lhs}, {rhs} */\n"));
@@ -1097,4 +1191,51 @@ typedef struct {
         source_c,
         function_count: functions.len(),
     }
+}
+
+fn read_rodata_cstr(elf: &ElfFile<'_>, vaddr: u64) -> Option<String> {
+    let ro = elf.section_bytes(".rodata")?;
+    let ro_hdr = elf.sections.iter().find(|s| s.name == ".rodata")?;
+    if vaddr < ro_hdr.addr || vaddr >= ro_hdr.addr.saturating_add(ro_hdr.size) {
+        return None;
+    }
+    let rel = (vaddr - ro_hdr.addr) as usize;
+    let slice = ro.get(rel..)?;
+    let end = slice.iter().take(128).position(|&b| b == 0)?;
+    if end < 2 {
+        return None;
+    }
+    let s = std::str::from_utf8(&slice[..end]).ok()?;
+    if s.chars().all(|c| !c.is_control() || c == '\n' || c == '\t') {
+        Some(s.to_string())
+    } else {
+        None
+    }
+}
+
+fn stack_local_name(base: &str, offset: i64) -> Option<String> {
+    if matches!(base, "sp" | "x29" | "rbp" | "rsp" | "x31") {
+        if offset >= 0 {
+            Some(format!("local_{offset}"))
+        } else {
+            Some(format!("local_neg_{}", offset.unsigned_abs()))
+        }
+    } else {
+        None
+    }
+}
+
+fn collect_stack_locals(hir: &NativeFunctionHir) -> BTreeSet<String> {
+    let mut locals = BTreeSet::new();
+    for op in &hir.nir_ops {
+        match op {
+            NirOp::Load { base, offset, .. } | NirOp::Store { base, offset, .. } => {
+                if let Some(name) = stack_local_name(base, *offset) {
+                    locals.insert(name);
+                }
+            }
+            _ => {}
+        }
+    }
+    locals
 }

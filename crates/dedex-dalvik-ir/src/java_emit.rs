@@ -6,8 +6,8 @@ use dedex_core::{Tier, TypeDescriptor};
 
 use crate::decoder::InvokeKind;
 use crate::ssa::{SsaId, SsaMethod, SsaRhs, SsaStmt, SsaStmtKind};
-use crate::structurer::{structure_ssa_regions, StructuredRegion};
-use dedex_dex::TryItem;
+use crate::structurer::{structure_ssa_regions_with_handlers, StructuredRegion};
+use dedex_dex::{CatchHandler, DexFile, TryItem};
 
 /// Emits Java/Kotlin pseudocode from SSA IR at the requested tier.
 pub fn emit_java_from_ssa(
@@ -16,7 +16,7 @@ pub fn emit_java_from_ssa(
     types: &HashMap<SsaId, String>,
     tier: Tier,
 ) -> String {
-    emit_java_from_ssa_with_tries(signature_header, ssa, &[], types, tier)
+    emit_java_from_ssa_full(signature_header, ssa, &[], &[], None, types, tier)
 }
 
 /// Emits structured Java/Kotlin pseudocode using `TryItem` exception regions for Tier 1.
@@ -24,6 +24,19 @@ pub fn emit_java_from_ssa_with_tries(
     signature_header: &str,
     ssa: &SsaMethod,
     tries: &[TryItem],
+    types: &HashMap<SsaId, String>,
+    tier: Tier,
+) -> String {
+    emit_java_from_ssa_full(signature_header, ssa, tries, &[], None, types, tier)
+}
+
+/// Emits structured Java/Kotlin pseudocode with full `CatchHandler` types, `finally`, and DEX metadata.
+pub fn emit_java_from_ssa_full(
+    signature_header: &str,
+    ssa: &SsaMethod,
+    tries: &[TryItem],
+    catch_handlers: &[CatchHandler],
+    dex: Option<&DexFile<'_>>,
     types: &HashMap<SsaId, String>,
     tier: Tier,
 ) -> String {
@@ -36,7 +49,7 @@ pub fn emit_java_from_ssa_with_tries(
 
     let ctx = VarContext::build(signature_header, ssa, types);
     if matches!(tier, Tier::Tier1Structured) {
-        let region = structure_ssa_regions(ssa, tries);
+        let region = structure_ssa_regions_with_handlers(ssa, tries, catch_handlers, dex);
         emit_region(
             &mut out,
             &region,
@@ -46,6 +59,7 @@ pub fn emit_java_from_ssa_with_tries(
             1,
             &mut declared,
             Some(&ctx),
+            dex,
         );
     } else {
         for (b_idx, block) in ssa.blocks.iter().enumerate() {
@@ -62,6 +76,7 @@ pub fn emit_java_from_ssa_with_tries(
                     1,
                     &mut declared,
                     Some(&ctx),
+                    dex,
                 );
             }
         }
@@ -82,6 +97,8 @@ struct VarContext {
     skip_assign: HashSet<SsaId>,
     inline_rhs: HashMap<SsaId, SsaRhs>,
     ctor_merged: HashMap<SsaId, SsaId>,
+    /// Maps `StringBuilder.toString()` destination `SsaId` -> appended argument `SsaId`s.
+    sb_chains: HashMap<SsaId, Vec<SsaId>>,
 }
 
 fn parse_sig_param_names(signature_header: &str) -> Vec<String> {
@@ -269,11 +286,71 @@ impl VarContext {
             }
         }
 
+        // Detect StringBuilder().append(...)...toString() chains within each block
+        let mut sb_chains: HashMap<SsaId, Vec<SsaId>> = HashMap::new();
+        for block in &ssa.blocks {
+            let mut active_sb: HashMap<SsaId, Vec<SsaId>> = HashMap::new();
+            for stmt in &block.stmts {
+                match &stmt.kind {
+                    SsaStmtKind::Assign {
+                        dst,
+                        rhs: SsaRhs::NewInstance(cls),
+                    } if cls == "Ljava/lang/StringBuilder;" => {
+                        active_sb.insert(*dst, Vec::new());
+                    }
+                    SsaStmtKind::InvokeVoid {
+                        owner, name, args, ..
+                    } if owner == "Ljava/lang/StringBuilder;" && name == "<init>" => {
+                        if let Some(&sb) = args.first() {
+                            if let Some(parts) = active_sb.get_mut(&sb) {
+                                if let Some(&init_arg) = args.get(1) {
+                                    parts.push(init_arg);
+                                }
+                            }
+                        }
+                    }
+                    SsaStmtKind::Assign {
+                        dst,
+                        rhs:
+                            SsaRhs::Invoke {
+                                owner, name, args, ..
+                            },
+                    } if owner == "Ljava/lang/StringBuilder;" && name == "append" => {
+                        if let (Some(&sb), Some(&arg)) = (args.first(), args.get(1)) {
+                            if let Some(mut parts) = active_sb.remove(&sb) {
+                                parts.push(arg);
+                                active_sb.insert(*dst, parts);
+                                active_sb
+                                    .insert(sb, active_sb.get(dst).cloned().unwrap_or_default());
+                            }
+                        }
+                    }
+                    SsaStmtKind::Assign {
+                        dst,
+                        rhs:
+                            SsaRhs::Invoke {
+                                owner, name, args, ..
+                            },
+                    } if owner == "Ljava/lang/StringBuilder;" && name == "toString" => {
+                        if let Some(&sb) = args.first() {
+                            if let Some(parts) = active_sb.get(&sb) {
+                                if !parts.is_empty() {
+                                    sb_chains.insert(*dst, parts.clone());
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         Self {
             names,
             skip_assign,
             inline_rhs,
             ctor_merged,
+            sb_chains,
         }
     }
 
@@ -450,17 +527,22 @@ fn emit_region(
     indent: usize,
     declared: &mut HashSet<SsaId>,
     ctx: Option<&VarContext>,
+    dex: Option<&DexFile<'_>>,
 ) {
     let pad = "    ".repeat(indent);
     match region {
         StructuredRegion::Seq(items) => {
             for item in items {
-                emit_region(out, item, types, use_types, tier, indent, declared, ctx);
+                emit_region(
+                    out, item, types, use_types, tier, indent, declared, ctx, dex,
+                );
             }
         }
         StructuredRegion::Block(stmts) => {
             for stmt in stmts {
-                emit_stmt(out, stmt, types, use_types, tier, indent, declared, ctx);
+                emit_stmt(
+                    out, stmt, types, use_types, tier, indent, declared, ctx, dex,
+                );
             }
         }
         StructuredRegion::IfElse {
@@ -481,10 +563,21 @@ fn emit_region(
                 indent + 1,
                 declared,
                 ctx,
+                dex,
             );
             if let Some(eb) = else_branch {
                 out.push_str(&format!("{pad}}} else {{\n"));
-                emit_region(out, eb, types, use_types, tier, indent + 1, declared, ctx);
+                emit_region(
+                    out,
+                    eb,
+                    types,
+                    use_types,
+                    tier,
+                    indent + 1,
+                    declared,
+                    ctx,
+                    dex,
+                );
             }
             out.push_str(&format!("{pad}}}\n"));
         }
@@ -493,7 +586,17 @@ fn emit_region(
                 .map(|c| c.rewrite_expr(cond_expr))
                 .unwrap_or_else(|| cond_expr.clone());
             out.push_str(&format!("{pad}while ({cond}) {{\n"));
-            emit_region(out, body, types, use_types, tier, indent + 1, declared, ctx);
+            emit_region(
+                out,
+                body,
+                types,
+                use_types,
+                tier,
+                indent + 1,
+                declared,
+                ctx,
+                dex,
+            );
             out.push_str(&format!("{pad}}}\n"));
         }
         StructuredRegion::DoWhile { body, cond_expr } => {
@@ -501,7 +604,17 @@ fn emit_region(
                 .map(|c| c.rewrite_expr(cond_expr))
                 .unwrap_or_else(|| cond_expr.clone());
             out.push_str(&format!("{pad}do {{\n"));
-            emit_region(out, body, types, use_types, tier, indent + 1, declared, ctx);
+            emit_region(
+                out,
+                body,
+                types,
+                use_types,
+                tier,
+                indent + 1,
+                declared,
+                ctx,
+                dex,
+            );
             out.push_str(&format!("{pad}}} while ({cond});\n"));
         }
         StructuredRegion::Switch {
@@ -515,14 +628,34 @@ fn emit_region(
             out.push_str(&format!("{pad}switch ({sw_expr}) {{\n"));
             for (val, body) in cases {
                 out.push_str(&format!("{pad}    case {val}:\n"));
-                emit_region(out, body, types, use_types, tier, indent + 2, declared, ctx);
+                emit_region(
+                    out,
+                    body,
+                    types,
+                    use_types,
+                    tier,
+                    indent + 2,
+                    declared,
+                    ctx,
+                    dex,
+                );
                 if !ends_with_terminator(body) {
                     out.push_str(&format!("{pad}        break;\n"));
                 }
             }
             if let Some(def) = default {
                 out.push_str(&format!("{pad}    default:\n"));
-                emit_region(out, def, types, use_types, tier, indent + 2, declared, ctx);
+                emit_region(
+                    out,
+                    def,
+                    types,
+                    use_types,
+                    tier,
+                    indent + 2,
+                    declared,
+                    ctx,
+                    dex,
+                );
             }
             out.push_str(&format!("{pad}}}\n"));
         }
@@ -540,9 +673,14 @@ fn emit_region(
                 indent + 1,
                 declared,
                 ctx,
+                dex,
             );
             for (ex_ty, c_body) in catch_blocks {
-                out.push_str(&format!("{pad}}} catch ({ex_ty} e) {{\n"));
+                if ex_ty == "finally" {
+                    out.push_str(&format!("{pad}}} finally {{\n"));
+                } else {
+                    out.push_str(&format!("{pad}}} catch ({ex_ty} e) {{\n"));
+                }
                 emit_region(
                     out,
                     c_body,
@@ -552,8 +690,27 @@ fn emit_region(
                     indent + 1,
                     declared,
                     ctx,
+                    dex,
                 );
             }
+            out.push_str(&format!("{pad}}}\n"));
+        }
+        StructuredRegion::Synchronized { lock_reg, body } => {
+            let lock_name = ctx
+                .map(|c| c.var_str(*lock_reg, 0))
+                .unwrap_or_else(|| format!("v{lock_reg}"));
+            out.push_str(&format!("{pad}synchronized ({lock_name}) {{\n"));
+            emit_region(
+                out,
+                body,
+                types,
+                use_types,
+                tier,
+                indent + 1,
+                declared,
+                ctx,
+                dex,
+            );
             out.push_str(&format!("{pad}}}\n"));
         }
     }
@@ -580,6 +737,7 @@ fn emit_stmt(
     indent: usize,
     declared: &mut HashSet<SsaId>,
     ctx: Option<&VarContext>,
+    dex: Option<&DexFile<'_>>,
 ) {
     let pad = "    ".repeat(indent);
     let vname = |id: SsaId| -> String {
@@ -601,24 +759,32 @@ fn emit_stmt(
             } else {
                 String::new()
             };
-            let rhs_str = match rhs {
-                SsaRhs::IntConst(0, false)
-                    if types
-                        .get(dst)
-                        .is_some_and(|t| t.starts_with('L') || t.starts_with('[')) =>
-                {
-                    "null".to_string()
-                }
-                SsaRhs::IntConst(v, false)
-                    if types.get(dst).is_some_and(|t| t == "Z") && (*v == 0 || *v == 1) =>
-                {
-                    if *v == 1 {
-                        "true".to_string()
-                    } else {
-                        "false".to_string()
+            let rhs_str = if let Some(parts) = ctx.and_then(|c| c.sb_chains.get(dst)) {
+                parts
+                    .iter()
+                    .map(|id| vname(*id))
+                    .collect::<Vec<_>>()
+                    .join(" + ")
+            } else {
+                match rhs {
+                    SsaRhs::IntConst(0, false)
+                        if types
+                            .get(dst)
+                            .is_some_and(|t| t.starts_with('L') || t.starts_with('[')) =>
+                    {
+                        "null".to_string()
                     }
+                    SsaRhs::IntConst(v, false)
+                        if types.get(dst).is_some_and(|t| t == "Z") && (*v == 0 || *v == 1) =>
+                    {
+                        if *v == 1 {
+                            "true".to_string()
+                        } else {
+                            "false".to_string()
+                        }
+                    }
+                    _ => format_rhs_ctx_dex(rhs, ctx, dex, 0),
                 }
-                _ => format_rhs_ctx(rhs, ctx, 0),
             };
             out.push_str(&format!("{pad}{ty_prefix}{var_name} = {rhs_str};\n"));
         }
@@ -665,10 +831,18 @@ fn emit_stmt(
             call_site_idx,
             args,
         } => {
-            out.push_str(&format!(
-                "{pad}/* invokedynamic #{call_site_idx} */ ({});\n",
-                format_args(args, ctx)
-            ));
+            if let Some(cs) = dex.and_then(|d| d.call_site(*call_site_idx)) {
+                out.push_str(&format!(
+                    "{pad}/* invokedynamic {} */ ({});\n",
+                    cs.method_name,
+                    format_args(args, ctx)
+                ));
+            } else {
+                out.push_str(&format!(
+                    "{pad}/* invokedynamic #{call_site_idx} */ ({});\n",
+                    format_args(args, ctx)
+                ));
+            }
         }
         SsaStmtKind::FieldPut {
             obj,
@@ -746,6 +920,15 @@ fn emit_stmt(
 }
 
 fn format_rhs_ctx(rhs: &SsaRhs, ctx: Option<&VarContext>, depth: usize) -> String {
+    format_rhs_ctx_dex(rhs, ctx, None, depth)
+}
+
+fn format_rhs_ctx_dex(
+    rhs: &SsaRhs,
+    ctx: Option<&VarContext>,
+    dex: Option<&DexFile<'_>>,
+    depth: usize,
+) -> String {
     let vname = |id: SsaId| -> String {
         ctx.map(|c| c.var_str(id, depth))
             .unwrap_or_else(|| format!("v{id}"))
@@ -784,7 +967,22 @@ fn format_rhs_ctx(rhs: &SsaRhs, ctx: Option<&VarContext>, depth: usize) -> Strin
             call_site_idx,
             args,
         } => {
-            format!("invokedynamic#{call_site_idx}({})", format_args(args, ctx))
+            if let Some(cs) = dex.and_then(|d| d.call_site(*call_site_idx)) {
+                if cs.method_name == "makeConcatWithConstants" {
+                    args.iter()
+                        .map(|a| vname(*a))
+                        .collect::<Vec<_>>()
+                        .join(" + ")
+                } else {
+                    format!(
+                        "/* lambda: {} */ ({}) -> {{ /* ... */ }}",
+                        cs.method_name,
+                        format_args(args, ctx)
+                    )
+                }
+            } else {
+                format!("invokedynamic#{call_site_idx}({})", format_args(args, ctx))
+            }
         }
         SsaRhs::Binary { op, lhs, rhs } => format!("({} {op} {})", vname(*lhs), vname(*rhs)),
         SsaRhs::BinaryLit { op, lhs, lit } => {
@@ -860,4 +1058,69 @@ fn short_desc(desc: &str) -> String {
 
 fn short_java_type(full: &str) -> String {
     full.rsplit('.').next().unwrap_or(full).to_string()
+}
+
+/// Replaces Android `0x7f......` or decimal `2130706432..=2147483647` resource IDs
+/// in emitted Java source with symbolic `R.<type>.<name>` references outside string literals.
+#[must_use]
+pub fn resolve_android_resources(java_src: &str, res_map: &HashMap<u32, String>) -> String {
+    if res_map.is_empty() {
+        return java_src.to_string();
+    }
+    let mut out = String::with_capacity(java_src.len());
+    let bytes = java_src.as_bytes();
+    let mut i = 0;
+    let mut in_str = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' && (i == 0 || bytes[i - 1] != b'\\') {
+            in_str = !in_str;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if !in_str && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_') {
+            // Check 0x7f......
+            if bytes[i..].starts_with(b"0x7f") || bytes[i..].starts_with(b"0X7f") {
+                let mut end = i + 2;
+                while end < bytes.len() && bytes[end].is_ascii_hexdigit() {
+                    end += 1;
+                }
+                if end - (i + 2) == 8 {
+                    if let Ok(id) = u32::from_str_radix(&java_src[i + 2..end], 16) {
+                        if let Some(sym) = res_map.get(&id) {
+                            out.push_str(sym);
+                            i = end;
+                            continue;
+                        }
+                    }
+                }
+            }
+            // Check 10-digit decimal 213... (0x7f000000 = 2130706432)
+            if bytes[i..].starts_with(b"213") {
+                let mut end = i;
+                while end < bytes.len() && bytes[end].is_ascii_digit() {
+                    end += 1;
+                }
+                if end - i == 10 && (end == bytes.len() || !bytes[end].is_ascii_alphanumeric()) {
+                    if let Ok(id) = java_src[i..end].parse::<u32>() {
+                        if (0x7f00_0000..=0x7fff_ffff).contains(&id) {
+                            if let Some(sym) = res_map.get(&id) {
+                                out.push_str(sym);
+                                i = end;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(ch) = java_src[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
 }

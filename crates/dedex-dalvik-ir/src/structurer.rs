@@ -2,10 +2,11 @@
 
 use std::collections::{HashMap, HashSet};
 
-use dedex_dex::TryItem;
+use dedex_core::TypeDescriptor;
+use dedex_dex::{CatchHandler, DexFile, TryItem};
 use serde::{Deserialize, Serialize};
 
-use crate::ssa::{SsaBlock, SsaMethod, SsaRhs, SsaStmt, SsaStmtKind};
+use crate::ssa::{SsaBlock, SsaId, SsaMethod, SsaRhs, SsaStmt, SsaStmtKind};
 
 /// High-level structured control-flow region for Tier 1 AST emission.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,11 +35,25 @@ pub enum StructuredRegion {
         try_body: Box<StructuredRegion>,
         catch_blocks: Vec<(String, StructuredRegion)>,
     },
+    Synchronized {
+        lock_reg: SsaId,
+        body: Box<StructuredRegion>,
+    },
 }
 
 /// Recovers structured regions from an `SsaMethod` and `TryItem` table using
 /// reaching-condition merge detection and back-edge loop classification.
 pub fn structure_ssa_regions(ssa: &SsaMethod, tries: &[TryItem]) -> StructuredRegion {
+    structure_ssa_regions_with_handlers(ssa, tries, &[], None)
+}
+
+/// Recovers structured regions with full typed `CatchHandler` & `finally` resolution.
+pub fn structure_ssa_regions_with_handlers(
+    ssa: &SsaMethod,
+    tries: &[TryItem],
+    catch_handlers: &[CatchHandler],
+    dex: Option<&DexFile<'_>>,
+) -> StructuredRegion {
     let mut visited = HashSet::new();
     let mut regions = Vec::new();
 
@@ -217,19 +232,23 @@ pub fn structure_ssa_regions(ssa: &SsaMethod, tries: &[TryItem]) -> StructuredRe
             }
             (Some((cur_start, buf)), new_try) => {
                 let flushed = std::mem::take(buf);
-                let try_end = tries
-                    .iter()
-                    .find(|t| t.start_addr == *cur_start)
+                let try_item = tries.iter().find(|t| t.start_addr == *cur_start);
+                let try_end = try_item
                     .map(|t| t.start_addr.saturating_add(t.insn_count as u32))
                     .unwrap_or(0);
-                let (catch_stmts, consumed_cur) =
-                    collect_catch_handler(ssa, idx, try_end, &pred_count, &mut visited);
+                let (catch_blocks, consumed_cur) = resolve_try_catches(
+                    ssa,
+                    idx,
+                    try_item,
+                    try_end,
+                    catch_handlers,
+                    dex,
+                    &pred_count,
+                    &mut visited,
+                );
                 regions.push(StructuredRegion::TryCatch {
                     try_body: Box::new(StructuredRegion::Seq(flushed)),
-                    catch_blocks: vec![(
-                        "Throwable".to_string(),
-                        StructuredRegion::Block(catch_stmts),
-                    )],
+                    catch_blocks,
                 });
                 pending_try = new_try.map(|ts| (ts, vec![region.clone()]));
                 if new_try.is_none() && !consumed_cur {
@@ -248,23 +267,107 @@ pub fn structure_ssa_regions(ssa: &SsaMethod, tries: &[TryItem]) -> StructuredRe
     }
 
     if let Some((cur_start, buf)) = pending_try {
-        let try_end = tries
-            .iter()
-            .find(|t| t.start_addr == cur_start)
+        let try_item = tries.iter().find(|t| t.start_addr == cur_start);
+        let try_end = try_item
             .map(|t| t.start_addr.saturating_add(t.insn_count as u32))
             .unwrap_or(0);
-        let (catch_stmts, _) =
-            collect_catch_handler(ssa, ssa.blocks.len(), try_end, &pred_count, &mut visited);
+        let (catch_blocks, _) = resolve_try_catches(
+            ssa,
+            ssa.blocks.len(),
+            try_item,
+            try_end,
+            catch_handlers,
+            dex,
+            &pred_count,
+            &mut visited,
+        );
         regions.push(StructuredRegion::TryCatch {
             try_body: Box::new(StructuredRegion::Seq(buf)),
-            catch_blocks: vec![(
-                "Throwable".to_string(),
-                StructuredRegion::Block(catch_stmts),
-            )],
+            catch_blocks,
         });
     }
 
-    StructuredRegion::Seq(regions)
+    refine_structured_region(StructuredRegion::Seq(regions))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_try_catches(
+    ssa: &SsaMethod,
+    search_from: usize,
+    try_item: Option<&TryItem>,
+    try_end: u32,
+    catch_handlers: &[CatchHandler],
+    dex: Option<&DexFile<'_>>,
+    pred_count: &HashMap<usize, usize>,
+    visited: &mut HashSet<usize>,
+) -> (Vec<(String, StructuredRegion)>, bool) {
+    if let Some(ti) = try_item {
+        if let Some(ch) = catch_handlers
+            .iter()
+            .find(|c| c.offset_from_list == ti.handler_off)
+        {
+            let mut out = Vec::new();
+            let mut consumed_cur = false;
+            for h in &ch.handlers {
+                let ty_name = h
+                    .type_idx
+                    .and_then(|idx| dex.and_then(|d| d.type_desc(idx).ok()))
+                    .and_then(|desc| TypeDescriptor::parse(&desc).map(|td| td.to_java_name()))
+                    .unwrap_or_else(|| "Exception".to_string());
+                let (stmts, used_cur) =
+                    collect_handler_at_addr(ssa, search_from, h.addr, pred_count, visited);
+                consumed_cur |= used_cur;
+                out.push((ty_name, StructuredRegion::Block(stmts)));
+            }
+            if let Some(all_addr) = ch.catch_all_addr {
+                let (stmts, used_cur) =
+                    collect_handler_at_addr(ssa, search_from, all_addr, pred_count, visited);
+                consumed_cur |= used_cur;
+                let label = if !out.is_empty()
+                    || stmts
+                        .last()
+                        .is_some_and(|s| matches!(s.kind, SsaStmtKind::Throw(_)))
+                {
+                    "finally".to_string()
+                } else {
+                    "Throwable".to_string()
+                };
+                out.push((label, StructuredRegion::Block(stmts)));
+            }
+            if !out.is_empty() {
+                return (out, consumed_cur);
+            }
+        }
+    }
+
+    let (catch_stmts, consumed_cur) =
+        collect_catch_handler(ssa, search_from, try_end, pred_count, visited);
+    (
+        vec![(
+            "Throwable".to_string(),
+            StructuredRegion::Block(catch_stmts),
+        )],
+        consumed_cur,
+    )
+}
+
+fn collect_handler_at_addr(
+    ssa: &SsaMethod,
+    search_from: usize,
+    addr: u32,
+    pred_count: &HashMap<usize, usize>,
+    visited: &mut HashSet<usize>,
+) -> (Vec<SsaStmt>, bool) {
+    if let Some(b) = ssa.blocks.iter().find(|b| b.start_offset == addr) {
+        let is_cur = b.id == search_from;
+        if is_cur || !visited.contains(&b.id) {
+            if is_cur {
+                visited.remove(&b.id);
+            }
+            return (collect_linear_chain(ssa, b.id, pred_count, visited), is_cur);
+        }
+    }
+    (Vec::new(), false)
 }
 
 fn collect_catch_handler(
@@ -330,12 +433,12 @@ fn collect_structured_region(
     visited: &mut HashSet<usize>,
     depth: usize,
 ) -> StructuredRegion {
-    if depth >= 8 {
+    if depth >= 24 {
         return StructuredRegion::Block(collect_linear_chain(ssa, start_id, pred_count, visited));
     }
     let mut seq = Vec::new();
     let mut cur = Some(start_id);
-    for _ in 0..16 {
+    for _ in 0..64 {
         let Some(bid) = cur else { break };
         if !visited.insert(bid) {
             break;
@@ -425,7 +528,7 @@ fn collect_linear_chain(
 ) -> Vec<SsaStmt> {
     let mut out = Vec::new();
     let mut cur = Some(start_id);
-    for _ in 0..16 {
+    for _ in 0..64 {
         let Some(bid) = cur else { break };
         if !visited.insert(bid) {
             break;
@@ -460,4 +563,126 @@ fn non_branch_stmts(block: &SsaBlock) -> Vec<SsaStmt> {
         })
         .cloned()
         .collect()
+}
+
+fn unwrap_single_seq(reg: StructuredRegion) -> StructuredRegion {
+    match reg {
+        StructuredRegion::Seq(mut items) if items.len() == 1 => unwrap_single_seq(items.remove(0)),
+        other => other,
+    }
+}
+
+/// Refines structured regions by collapsing nested `if (a) { if (b) { ... } }`
+/// into `if ((a) && (b)) { ... }` and lifting `Monitor` pairs into `Synchronized`.
+fn refine_structured_region(reg: StructuredRegion) -> StructuredRegion {
+    match reg {
+        StructuredRegion::Seq(items) => {
+            let refined: Vec<StructuredRegion> =
+                items.into_iter().map(refine_structured_region).collect();
+            StructuredRegion::Seq(refined)
+        }
+        StructuredRegion::Block(stmts) => lift_monitor_block(stmts),
+        StructuredRegion::IfElse {
+            cond_expr,
+            then_branch,
+            else_branch,
+        } => {
+            let then_ref = unwrap_single_seq(refine_structured_region(*then_branch));
+            let else_ref = else_branch.map(|e| Box::new(refine_structured_region(*e)));
+            if else_ref.is_none() {
+                if let StructuredRegion::IfElse {
+                    cond_expr: inner_cond,
+                    then_branch: inner_then,
+                    else_branch: None,
+                } = then_ref
+                {
+                    return StructuredRegion::IfElse {
+                        cond_expr: format!("({cond_expr}) && ({inner_cond})"),
+                        then_branch: inner_then,
+                        else_branch: None,
+                    };
+                }
+            }
+            StructuredRegion::IfElse {
+                cond_expr,
+                then_branch: Box::new(then_ref),
+                else_branch: else_ref,
+            }
+        }
+        StructuredRegion::While { cond_expr, body } => StructuredRegion::While {
+            cond_expr,
+            body: Box::new(refine_structured_region(*body)),
+        },
+        StructuredRegion::DoWhile { body, cond_expr } => StructuredRegion::DoWhile {
+            body: Box::new(refine_structured_region(*body)),
+            cond_expr,
+        },
+        StructuredRegion::Switch {
+            expr,
+            cases,
+            default,
+        } => StructuredRegion::Switch {
+            expr,
+            cases: cases
+                .into_iter()
+                .map(|(k, v)| (k, refine_structured_region(v)))
+                .collect(),
+            default: default.map(|d| Box::new(refine_structured_region(*d))),
+        },
+        StructuredRegion::TryCatch {
+            try_body,
+            catch_blocks,
+        } => StructuredRegion::TryCatch {
+            try_body: Box::new(refine_structured_region(*try_body)),
+            catch_blocks: catch_blocks
+                .into_iter()
+                .map(|(ty, b)| (ty, refine_structured_region(b)))
+                .collect(),
+        },
+        StructuredRegion::Synchronized { lock_reg, body } => StructuredRegion::Synchronized {
+            lock_reg,
+            body: Box::new(refine_structured_region(*body)),
+        },
+    }
+}
+
+fn lift_monitor_block(stmts: Vec<SsaStmt>) -> StructuredRegion {
+    let enter_pos = stmts
+        .iter()
+        .position(|s| matches!(s.kind, SsaStmtKind::Monitor { enter: true, .. }));
+    let Some(start) = enter_pos else {
+        return StructuredRegion::Block(stmts);
+    };
+    let lock_reg = match stmts[start].kind {
+        SsaStmtKind::Monitor { reg, .. } => reg,
+        _ => return StructuredRegion::Block(stmts),
+    };
+    let Some(rel_end) = stmts[start + 1..].iter().position(|s| {
+        matches!(
+            s.kind,
+            SsaStmtKind::Monitor {
+                enter: false,
+                reg
+            } if reg == lock_reg
+        )
+    }) else {
+        return StructuredRegion::Block(stmts);
+    };
+    let end = start + 1 + rel_end;
+    let mut seq = Vec::new();
+    if start > 0 {
+        seq.push(StructuredRegion::Block(stmts[..start].to_vec()));
+    }
+    seq.push(StructuredRegion::Synchronized {
+        lock_reg,
+        body: Box::new(StructuredRegion::Block(stmts[start + 1..end].to_vec())),
+    });
+    if end + 1 < stmts.len() {
+        seq.push(lift_monitor_block(stmts[end + 1..].to_vec()));
+    }
+    if seq.len() == 1 {
+        seq.remove(0)
+    } else {
+        StructuredRegion::Seq(seq)
+    }
 }

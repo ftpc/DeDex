@@ -2,10 +2,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod dialogs;
+mod frida;
 mod project;
 mod search_dialog;
 mod syntax;
 mod terminal;
+mod xrefs;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -17,7 +19,7 @@ use dedex_agent::cve_scan::scan_rodata_advisories;
 use dedex_agent::playbook::{run_security_playbook, AuditFinding};
 use dedex_agent::{analyze_billing_and_entitlements, BillingEntitlementReport};
 use dedex_container::{
-    decode_axml, open_package_entries, LenientZip, ManifestSummary, SignatureReport,
+    decode_axml, open_package_entries, LenientZip, ManifestSummary, ResourceTable, SignatureReport,
 };
 use dedex_core::{
     detect_file_kind, sanitize_export_path, AndroidFileKind, BudgetConfig, ByteSource, IndexedItem,
@@ -25,7 +27,7 @@ use dedex_core::{
 };
 use dedex_dalvik_ir::{
     decode_instructions, decompile_class, emit_recompilable_java_unit, lift_to_ssa_with_params,
-    ControlFlowGraph, DecompiledClass,
+    resolve_android_resources, ControlFlowGraph, DecompiledClass,
 };
 use dedex_dex::{extract_embedded_dex_slices, DexFile, ProguardMapping};
 use dedex_hybrid::{inspect_hybrid_apk, HybridReport};
@@ -207,6 +209,7 @@ struct LoadedPackagePayload {
     loaded_dex_buffers: Arc<Vec<Vec<u8>>>,
     loaded_so_buffers: Arc<Vec<(String, Vec<u8>)>>,
     loaded_archive_raw: Option<Vec<u8>>,
+    resource_id_map: Arc<HashMap<u32, String>>,
     symbol_index: SymbolIndex,
     project_tree: FileTreeNode,
 }
@@ -656,6 +659,11 @@ pub struct DedexApp {
     loaded_dex_buffers: Arc<Vec<Vec<u8>>>,
     loaded_so_buffers: Arc<Vec<(String, Vec<u8>)>>,
     loaded_archive_raw: Option<Vec<u8>>,
+    resource_id_map: Arc<HashMap<u32, String>>,
+    dex_xref_hits: Vec<xrefs::DexXrefHit>,
+    dex_xref_query: String,
+    rename_from: String,
+    rename_to: String,
     show_left_panel: bool,
     left_minimized: bool,
     left_maximized: bool,
@@ -758,6 +766,11 @@ impl Default for DedexApp {
             loaded_dex_buffers: Arc::new(Vec::new()),
             loaded_so_buffers: Arc::new(Vec::new()),
             loaded_archive_raw: None,
+            resource_id_map: Arc::new(HashMap::new()),
+            dex_xref_hits: Vec::new(),
+            dex_xref_query: String::new(),
+            rename_from: String::new(),
+            rename_to: String::new(),
             show_left_panel: true,
             left_minimized: false,
             left_maximized: false,
@@ -903,6 +916,7 @@ impl DedexApp {
             let mut hybrid = HybridReport::default();
             let mut loaded_dex_buffers = Vec::new();
             let mut lib_buffers: Vec<(String, Vec<u8>)> = Vec::new();
+            let mut resource_id_map: HashMap<u32, String> = HashMap::new();
 
             match kind {
                 AndroidFileKind::Apk
@@ -917,6 +931,22 @@ impl DedexApp {
                         manifest = bundle.manifest;
                         loaded_dex_buffers = bundle.dex_buffers;
                         lib_buffers = bundle.so_buffers;
+                    }
+                    if let Ok(zip) = LenientZip::parse(bytes) {
+                        if let Some(arsc_entry) =
+                            zip.entries().iter().find(|e| e.name == "resources.arsc")
+                        {
+                            if let Ok(arsc_bytes) = zip.read_entry(arsc_entry, &budget) {
+                                if let Ok(table) = ResourceTable::parse(&arsc_bytes) {
+                                    for (&id, entry) in &table.entries {
+                                        resource_id_map.insert(
+                                            id,
+                                            format!("R.{}.{}", entry.type_name, entry.key_name),
+                                        );
+                                    }
+                                }
+                            }
+                        }
                     }
                     if let Ok(zip) = LenientZip::parse(bytes) {
                         hybrid = inspect_hybrid_apk(&zip, &budget);
@@ -1041,6 +1071,7 @@ impl DedexApp {
                 loaded_dex_buffers: Arc::new(loaded_dex_buffers),
                 loaded_so_buffers: Arc::new(lib_buffers),
                 loaded_archive_raw,
+                resource_id_map: Arc::new(resource_id_map),
                 symbol_index,
                 project_tree,
             }));
@@ -1061,6 +1092,7 @@ impl DedexApp {
             &self.loaded_dex_buffers,
             &self.class_locations,
             self.proguard_map.as_ref(),
+            &self.resource_id_map,
             desc,
             budget,
             show_full_file,
@@ -1079,6 +1111,7 @@ impl DedexApp {
         let dex_buffers = Arc::clone(&self.loaded_dex_buffers);
         let class_locations = Arc::clone(&self.class_locations);
         let proguard_map = self.proguard_map.clone();
+        let resource_id_map = Arc::clone(&self.resource_id_map);
         let desc_owned = desc.to_string();
         let tab_tx = self.tab_tx.clone();
         let prog_tx = self.prog_tx.clone();
@@ -1089,6 +1122,7 @@ impl DedexApp {
                 &dex_buffers,
                 &class_locations,
                 proguard_map.as_ref(),
+                &resource_id_map,
                 &desc_owned,
                 &budget,
                 false,
@@ -2932,6 +2966,10 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
             return;
         }
 
+        let mut gen_frida: Option<(String, String, Vec<String>, String)> = None;
+        let mut find_usages: Option<String> = None;
+        let mut apply_rename = false;
+
         if let Some(tab) = self.open_tabs.get_mut(self.active_center_tab) {
             match &mut tab.content {
                 EditorTabContent::DalvikClass {
@@ -2943,6 +2981,48 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
                     ui.horizontal(|ui| {
                         ui.selectable_value(show_full_file, false, "Method View");
                         ui.selectable_value(show_full_file, true, "Full Class (.java)");
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        if let Some(m) = decompiled.methods.get(*selected_method_idx) {
+                            if ui
+                                .small_button("🪝 Frida Hook")
+                                .on_hover_text("Generate an overload-safe Frida Java.perform hook")
+                                .clicked()
+                            {
+                                gen_frida = Some((
+                                    decompiled.java_name.clone(),
+                                    m.data.name.clone(),
+                                    Vec::new(),
+                                    "Object".to_string(),
+                                ));
+                            }
+                            if ui
+                                .small_button("🔍 Find Usages")
+                                .on_hover_text("Search all DEX classes for callers & references")
+                                .clicked()
+                            {
+                                find_usages = Some(m.data.name.clone());
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.rename_from)
+                                .hint_text("oldSym")
+                                .desired_width(68.0),
+                        );
+                        ui.label("->");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.rename_to)
+                                .hint_text("newSym")
+                                .desired_width(68.0),
+                        );
+                        if ui.small_button("Rename").clicked()
+                            && !self.rename_from.trim().is_empty()
+                            && !self.rename_to.trim().is_empty()
+                        {
+                            apply_rename = true;
+                        }
                     });
                     ui.separator();
                     egui::ScrollArea::vertical()
@@ -2979,6 +3059,64 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
             }
         } else {
             ui.small("Open a class or file to inspect its Outline.");
+        }
+
+        if let Some((cls_name, method_name, params, ret_ty)) = gen_frida {
+            let script = frida::generate_frida_java_hook(&cls_name, &method_name, &params, &ret_ty);
+            let title = format!("frida_{method_name}.js");
+            self.open_tabs.push(OpenClassTab {
+                descriptor: format!("__frida__:{cls_name}:{method_name}"),
+                short_name: title.clone(),
+                is_dalvik: false,
+                content: EditorTabContent::NativeOrFile {
+                    archive_path: title,
+                    code: script,
+                    is_native_so: false,
+                },
+            });
+            self.active_center_tab = self.open_tabs.len() - 1;
+            self.status_msg = format!("Generated Frida hook for {cls_name}.{method_name}");
+        }
+        if let Some(q) = find_usages {
+            self.dex_xref_query = q.clone();
+            self.dex_xref_hits = xrefs::find_dex_xrefs(&self.loaded_dex_buffers, &q, 150);
+            self.right_tab = RightTab::JniXrefs;
+            self.bottom_inspector_active = true;
+            self.status_msg = format!(
+                "Found {} DEX cross-references for '{q}'",
+                self.dex_xref_hits.len()
+            );
+        }
+        if apply_rename {
+            let from = self.rename_from.trim().to_string();
+            let to = self.rename_to.trim().to_string();
+            let mut updated = 0usize;
+            for tab in &mut self.open_tabs {
+                match &mut tab.content {
+                    EditorTabContent::DalvikClass {
+                        recompilable_java,
+                        decompiled,
+                        ..
+                    } => {
+                        if recompilable_java.contains(&from) {
+                            *recompilable_java = recompilable_java.replace(&from, &to);
+                            updated += 1;
+                        }
+                        for m in &mut decompiled.methods {
+                            if m.data.code.contains(&from) {
+                                m.data.code = m.data.code.replace(&from, &to);
+                            }
+                        }
+                    }
+                    EditorTabContent::NativeOrFile { code, .. } => {
+                        if code.contains(&from) {
+                            *code = code.replace(&from, &to);
+                            updated += 1;
+                        }
+                    }
+                }
+            }
+            self.status_msg = format!("Renamed '{from}' -> '{to}' across {updated} open tab(s).");
         }
     }
 
@@ -3095,6 +3233,7 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
                 ui.separator();
 
                 let mut jump_target: Option<String> = None;
+                let mut native_frida_target: Option<(String, String)> = None;
                 let mut shown = 0usize;
                 for x in &self.jni_xrefs {
                     let matches = match self.jni_filter {
@@ -3152,13 +3291,69 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
                             .as_deref()
                             .map(|s| format!(" ({s})"))
                             .unwrap_or_default();
-                        ui.small(format!("Native: {lib}{addr_str}{sym_str}"));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.small(format!("Native: {lib}{addr_str}{sym_str}"));
+                            if let Some(sym) = x.matched_symbol.as_deref() {
+                                if ui.small_button("🪝 Frida").clicked() {
+                                    native_frida_target =
+                                        Some((lib.clone(), sym.to_string()));
+                                }
+                            }
+                        });
                     }
                     ui.monospace(&x.c_signature);
                     ui.separator();
                 }
                 if shown == 0 {
                     ui.label("No JNI bindings match the selected filter.");
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.strong(format!("DEX Find Usages ({})", self.dex_xref_hits.len()));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.dex_xref_query)
+                            .hint_text("method / field / string...")
+                            .desired_width(160.0),
+                    );
+                    if ui.small_button("Search").clicked() {
+                        self.dex_xref_hits = xrefs::find_dex_xrefs(
+                            &self.loaded_dex_buffers,
+                            &self.dex_xref_query,
+                            150,
+                        );
+                    }
+                });
+                for hit in self.dex_xref_hits.iter().take(100) {
+                    ui.horizontal_wrapped(|ui| {
+                        let pretty = hit
+                            .caller_class
+                            .trim_start_matches('L')
+                            .trim_end_matches(';')
+                            .replace('/', ".");
+                        if ui
+                            .link(format!("{pretty}::{} @ {:#x}", hit.caller_method, hit.offset))
+                            .clicked()
+                        {
+                            jump_target = Some(hit.caller_class.clone());
+                        }
+                        ui.small(&hit.detail);
+                    });
+                }
+                if let Some((lib, sym)) = native_frida_target {
+                    let script = frida::generate_frida_native_hook(&lib, &sym);
+                    let title = format!("frida_{sym}.js");
+                    self.open_tabs.push(OpenClassTab {
+                        descriptor: format!("__frida_native__:{lib}:{sym}"),
+                        short_name: title.clone(),
+                        is_dalvik: false,
+                        content: EditorTabContent::NativeOrFile {
+                            archive_path: title,
+                            code: script,
+                            is_native_so: false,
+                        },
+                    });
+                    self.active_center_tab = self.open_tabs.len() - 1;
+                    self.status_msg = format!("Generated native Frida hook for {lib}!{sym}");
                 }
                 if let Some(cls_desc) = jump_target {
                     self.select_class(&cls_desc);
@@ -3568,6 +3763,7 @@ impl eframe::App for DedexApp {
                     self.loaded_dex_buffers = payload.loaded_dex_buffers;
                     self.loaded_so_buffers = payload.loaded_so_buffers;
                     self.loaded_archive_raw = payload.loaded_archive_raw;
+                    self.resource_id_map = payload.resource_id_map;
                     self.symbol_index = payload.symbol_index;
                     self.project_tree = payload.project_tree;
                     self.tree_epoch = self.tree_epoch.wrapping_add(1);
@@ -6295,6 +6491,7 @@ fn decompile_class_entry_from_buffers(
     dex_buffers: &[Vec<u8>],
     class_locations: &HashMap<String, (usize, u32)>,
     proguard_map: Option<&ProguardMapping>,
+    resource_id_map: &HashMap<u32, String>,
     desc: &str,
     budget: &BudgetConfig,
     show_full_file: bool,
@@ -6304,9 +6501,18 @@ fn decompile_class_entry_from_buffers(
         cls.methods = cls
             .methods
             .into_iter()
-            .map(|m| verify_and_heal_method(m, None))
+            .map(|mut m| {
+                m = verify_and_heal_method(m, None);
+                if !resource_id_map.is_empty() {
+                    m.data.code = resolve_android_resources(&m.data.code, resource_id_map);
+                }
+                m
+            })
             .collect();
         let mut recomp = emit_recompilable_java_unit(dex, outline, &cls);
+        if !resource_id_map.is_empty() {
+            recomp = resolve_android_resources(&recomp, resource_id_map);
+        }
         if let Some(map) = proguard_map {
             let retraced = map.retrace_class(&cls.java_name);
             if retraced != cls.java_name {

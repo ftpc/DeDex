@@ -3,9 +3,40 @@
 use std::collections::{BTreeSet, HashMap};
 
 use dedex_core::TypeDescriptor;
-use dedex_dex::{ClassOutline, DexFile};
+use dedex_dex::{
+    extract_generic_signature, extract_kotlin_metadata, ClassAnnotations, ClassOutline,
+    DexAnnotation, DexFile,
+};
 
 use crate::cascade::DecompiledClass;
+use crate::kotlin_sugar::detect_class_sugar;
+
+fn find_class_annotations(dex: &DexFile<'_>, descriptor: &str) -> ClassAnnotations {
+    for idx in 0..dex.class_count() {
+        if let Ok(outline) = dex.class_outline(idx) {
+            if outline.descriptor == descriptor {
+                return dex.class_annotations(idx).unwrap_or_default();
+            }
+        }
+    }
+    ClassAnnotations::default()
+}
+
+fn format_java_annotations(anns: &[DexAnnotation], indent: &str) -> String {
+    let mut out = String::new();
+    for ann in anns {
+        if ann.type_desc.starts_with("Ldalvik/annotation/") || ann.type_desc == "Lkotlin/Metadata;"
+        {
+            continue;
+        }
+        if let Some(td) = TypeDescriptor::parse(&ann.type_desc) {
+            let name = td.to_java_name();
+            let simple = name.rsplit('.').next().unwrap_or(&name);
+            out.push_str(&format!("{indent}@{simple}\n"));
+        }
+    }
+    out
+}
 
 fn collect_import(
     desc: &str,
@@ -86,6 +117,22 @@ pub fn emit_recompilable_java_unit(
         out.push('\n');
     }
 
+    let class_anns = find_class_annotations(dex, &outline.descriptor);
+    if let Some(km) = extract_kotlin_metadata(&class_anns.class_annotations) {
+        out.push_str(&format!(
+            "// Kotlin class (metadata v{:?}, kind={})\n",
+            km.metadata_version, km.kind
+        ));
+    }
+    let sugar = detect_class_sugar(dex, outline);
+    if !sugar.is_empty() {
+        out.push_str(&format!("// Sugar patterns: {:?}\n", sugar));
+    }
+    if let Some(sig) = extract_generic_signature(&class_anns.class_annotations) {
+        out.push_str(&format!("// Generic Signature: {sig}\n"));
+    }
+    out.push_str(&format_java_annotations(&class_anns.class_annotations, ""));
+
     let simple_name = full_name.rsplit('.').next().unwrap_or(&full_name);
     let mods = outline.access_flags.to_java_modifiers(false);
     let kind_kw = if outline.access_flags.has(dedex_core::AccessFlags::INTERFACE) {
@@ -130,6 +177,9 @@ pub fn emit_recompilable_java_unit(
         .chain(outline.instance_fields.iter())
     {
         if let Ok(fref) = dex.field_ref(f.field_idx) {
+            if let Some(f_anns) = class_anns.field_annotations.get(&f.field_idx) {
+                out.push_str(&format_java_annotations(f_anns, "    "));
+            }
             let f_mods = f.access_flags.to_java_modifiers(false);
             let f_ty = TypeDescriptor::parse(&fref.type_desc)
                 .map(|t| t.to_java_name())
