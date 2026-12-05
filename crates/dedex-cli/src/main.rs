@@ -7,8 +7,8 @@ use std::process::ExitCode;
 
 use dedex_agent::{analyze_billing_and_entitlements, triage_package};
 use dedex_container::{
-    decode_aab_manifest_proto, decode_axml, inspect_signatures, LenientZip, ManifestSummary,
-    ResourceTable, SignatureReport,
+    decode_aab_manifest_proto, decode_axml, inspect_signatures, open_package_entries, LenientZip,
+    ManifestSummary, ResourceTable, SignatureReport,
 };
 use dedex_core::{
     detect_file_kind, AndroidFileKind, BudgetConfig, ByteSource, IndexedItem, SymbolIndex,
@@ -165,6 +165,13 @@ fn main() -> ExitCode {
             let fuzzy = args.iter().any(|a| a == "--fuzzy");
             cmd_search(target, query, fuzzy, as_json)
         }
+        "diff" => {
+            let Some(other) = positionals.get(1).copied() else {
+                print_usage();
+                return ExitCode::from(2);
+            };
+            cmd_diff(target, other, as_json)
+        }
         _ => {
             print_usage();
             ExitCode::from(2)
@@ -190,6 +197,7 @@ fn print_usage() {
     eprintln!("  dedex agent <file.apk> [--json]");
     eprintln!("  dedex billing-audit <file.apk|dex> [--json]");
     eprintln!("  dedex search <file.apk|dex> <pattern> [--fuzzy] [--json]");
+    eprintln!("  dedex diff <file_a.apk|dex> <file_b.apk|dex> [--json]");
     eprintln!("  dedex mcp");
 }
 
@@ -1144,5 +1152,121 @@ fn cmd_info(target: &str, as_json: bool) -> ExitCode {
         println!("  Native libs: {}", report.native_libs.len());
     }
 
+    ExitCode::SUCCESS
+}
+
+#[derive(Serialize)]
+struct DiffReport {
+    added_classes: Vec<String>,
+    removed_classes: Vec<String>,
+    added_permissions: Vec<String>,
+    removed_permissions: Vec<String>,
+    added_native_libs: Vec<String>,
+    removed_native_libs: Vec<String>,
+}
+
+struct DiffSets {
+    classes: std::collections::BTreeSet<String>,
+    perms: std::collections::BTreeSet<String>,
+    libs: std::collections::BTreeSet<String>,
+}
+
+fn collect_diff_sets(path: &str) -> std::result::Result<DiffSets, String> {
+    use std::collections::BTreeSet;
+    let src = ByteSource::from_file(Path::new(path)).map_err(|e| format!("open '{path}': {e}"))?;
+    let bytes = src.as_bytes();
+    let kind = detect_file_kind(bytes, Some(path));
+    let budget = BudgetConfig::default();
+
+    let mut classes = BTreeSet::new();
+    let mut perms = BTreeSet::new();
+    let mut libs = BTreeSet::new();
+
+    match kind {
+        AndroidFileKind::Dex => {
+            if let Ok(dex) = DexFile::parse(bytes) {
+                for i in 0..dex.class_count() {
+                    if let Ok(o) = dex.class_outline(i) {
+                        classes.insert(o.descriptor);
+                    }
+                }
+            }
+        }
+        _ => {
+            let bundle =
+                open_package_entries(bytes, &budget).map_err(|e| format!("parse '{path}': {e}"))?;
+            if let Some(mf) = bundle.manifest {
+                for p in mf.permissions {
+                    perms.insert(p);
+                }
+            }
+            for (lib, _) in &bundle.so_buffers {
+                libs.insert(lib.clone());
+            }
+            for db in &bundle.dex_buffers {
+                if let Ok(dex) = DexFile::parse(db) {
+                    for i in 0..dex.class_count() {
+                        if let Ok(o) = dex.class_outline(i) {
+                            classes.insert(o.descriptor);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(DiffSets {
+        classes,
+        perms,
+        libs,
+    })
+}
+
+fn cmd_diff(path_a: &str, path_b: &str, as_json: bool) -> ExitCode {
+    let a = match collect_diff_sets(path_a) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("Diff error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let b = match collect_diff_sets(path_b) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("Diff error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let report = DiffReport {
+        added_classes: b.classes.difference(&a.classes).cloned().collect(),
+        removed_classes: a.classes.difference(&b.classes).cloned().collect(),
+        added_permissions: b.perms.difference(&a.perms).cloned().collect(),
+        removed_permissions: a.perms.difference(&b.perms).cloned().collect(),
+        added_native_libs: b.libs.difference(&a.libs).cloned().collect(),
+        removed_native_libs: a.libs.difference(&b.libs).cloned().collect(),
+    };
+
+    if as_json {
+        if let Ok(json) = serde_json::to_string_pretty(&report) {
+            println!("{json}");
+        }
+    } else {
+        println!("DeDex Diff: {path_a} -> {path_b}");
+        println!(
+            "  Classes: +{} / -{}",
+            report.added_classes.len(),
+            report.removed_classes.len()
+        );
+        println!(
+            "  Permissions: +{} / -{}",
+            report.added_permissions.len(),
+            report.removed_permissions.len()
+        );
+        println!(
+            "  Native libs: +{} / -{}",
+            report.added_native_libs.len(),
+            report.removed_native_libs.len()
+        );
+    }
     ExitCode::SUCCESS
 }

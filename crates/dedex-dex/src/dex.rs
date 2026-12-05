@@ -193,6 +193,11 @@ impl<'a> DexFile<'a> {
         &self.header
     }
 
+    /// Returns the underlying raw DEX bytes.
+    pub(crate) fn raw_bytes(&self) -> &[u8] {
+        self.data
+    }
+
     /// Returns the number of classes in `class_defs`.
     pub fn class_count(&self) -> u32 {
         self.header.class_defs_size

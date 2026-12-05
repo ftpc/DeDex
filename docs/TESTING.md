@@ -32,7 +32,7 @@ Dedicated fuzz targets running in CI and nightly:
 ## 2. CI/CD Quality Gates
 Every PR must pass:
 1. `cargo fmt --check` & `cargo clippy --all-targets -- -D warnings`
-2. `cargo test --workspace` (`40/40` unit tests, including 100% MCP tool coverage, MCP 4-hint annotation checks, `cmp-long`/nullness verification regression, UI search/replace regression, and classpath verification)
+2. `cargo test --workspace` (`43/43` unit tests, including 100% MCP tool coverage, MCP 4-hint annotation checks, DEX annotation/Kotlin metadata extraction, `synchronized` & `R.id.*` resolution, Frida hook generation, `cmp-long`/nullness verification regression, UI search/replace regression, and classpath verification)
 3. `cargo audit` & `cargo deny check`
 4. Failure Corpus regression suite (`0` regressions)
 5. RAA `PyO3` & MCP integration smoke test

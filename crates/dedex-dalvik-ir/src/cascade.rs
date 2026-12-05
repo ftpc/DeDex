@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cfg::ControlFlowGraph;
 use crate::decoder::decode_instructions;
-use crate::java_emit::emit_java_from_ssa_with_tries;
+use crate::java_emit::emit_java_from_ssa_full;
 use crate::smali_emit::emit_smali;
 use crate::ssa::lift_to_ssa_with_params;
 use crate::type_solver::solve_types;
@@ -163,10 +163,12 @@ pub fn decompile_method(
             Tier::Tier1Structured
         };
 
-        let code = emit_java_from_ssa_with_tries(
+        let code = emit_java_from_ssa_full(
             &sig_header,
             &ssa,
             &code_item.tries,
+            &code_item.catch_handlers,
+            Some(dex),
             &type_res.types,
             chosen_tier,
         );

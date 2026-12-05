@@ -15,6 +15,7 @@ pub mod type_solver;
 pub use cascade::{decompile_class, decompile_method, DecompiledClass, DecompiledMethod};
 pub use cfg::{BasicBlock, ControlFlowGraph};
 pub use decoder::{decode_instructions, CmpOp, DecodedInsn, InsnKind, InvokeKind};
+pub use java_emit::{emit_java_from_ssa_full, resolve_android_resources};
 pub use kotlin_sugar::{detect_class_sugar, SugarPattern};
 pub use recompilable::emit_recompilable_java_unit;
 pub use ssa::{
@@ -225,5 +226,55 @@ mod tests {
         assert!(java.contains("case 1:"));
         assert!(java.contains("case 2:"));
         assert!(java.contains("default:"));
+    }
+
+    #[test]
+    fn test_resolve_android_resources_and_synchronized() {
+        let mut res_map = std::collections::HashMap::new();
+        res_map.insert(0x7f08_0042, "R.id.login_btn".to_string());
+        let src = "setContentView(2131230786); // 0x7f080042\nString s = \"2131230786\";\nfindViewById(0x7f080042);";
+        let resolved = resolve_android_resources(src, &res_map);
+        assert!(resolved.contains("setContentView(R.id.login_btn);"));
+        assert!(resolved.contains("findViewById(R.id.login_btn);"));
+        assert!(resolved.contains("\"2131230786\""));
+
+        let ssa = SsaMethod {
+            blocks: vec![SsaBlock {
+                id: 0,
+                start_offset: 0,
+                stmts: vec![
+                    SsaStmt {
+                        offset: 0,
+                        kind: SsaStmtKind::Monitor {
+                            reg: 1,
+                            enter: true,
+                        },
+                    },
+                    SsaStmt {
+                        offset: 2,
+                        kind: SsaStmtKind::Return(None),
+                    },
+                    SsaStmt {
+                        offset: 4,
+                        kind: SsaStmtKind::Monitor {
+                            reg: 1,
+                            enter: false,
+                        },
+                    },
+                ],
+                succs: Vec::new(),
+            }],
+            var_count: 2,
+        };
+        let java = emit_java_from_ssa_full(
+            "void syncTest()",
+            &ssa,
+            &[],
+            &[],
+            None,
+            &std::collections::HashMap::new(),
+            dedex_core::Tier::Tier1Structured,
+        );
+        assert!(java.contains("synchronized ("));
     }
 }
