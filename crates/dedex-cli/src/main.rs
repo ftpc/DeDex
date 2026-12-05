@@ -79,12 +79,25 @@ fn main() -> ExitCode {
         };
     }
 
-    let target_arg = args
-        .iter()
-        .skip(2)
-        .find(|a| !a.starts_with('-'))
-        .map(String::as_str);
-    let Some(target) = target_arg else {
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut skip_next = false;
+    for arg in args.iter().skip(2) {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if matches!(
+            arg.as_str(),
+            "--class" | "--out" | "--symbol" | "--mode" | "--seed" | "--export-cmake"
+        ) {
+            skip_next = true;
+            continue;
+        }
+        if !arg.starts_with('-') {
+            positionals.push(arg.as_str());
+        }
+    }
+    let Some(target) = positionals.first().copied() else {
         print_usage();
         return ExitCode::from(2);
     };
@@ -148,12 +161,7 @@ fn main() -> ExitCode {
         "hybrid" => cmd_hybrid(target, as_json),
         "arsc" => cmd_arsc(target, as_json),
         "search" => {
-            let query = args
-                .iter()
-                .skip(3)
-                .find(|a| !a.starts_with("--"))
-                .map(String::as_str)
-                .unwrap_or("");
+            let query = positionals.get(1).copied().unwrap_or("");
             let fuzzy = args.iter().any(|a| a == "--fuzzy");
             cmd_search(target, query, fuzzy, as_json)
         }
@@ -815,10 +823,14 @@ fn cmd_native(
             } else {
                 out_dir.to_path_buf()
             };
-            let _ = std::fs::create_dir_all(&lib_dir);
-            let _ = std::fs::write(lib_dir.join("jni_stubs.h"), &proj.jni_stubs_h);
-            let _ = std::fs::write(lib_dir.join(format!("{c_stem}.c")), &proj.source_c);
-            let _ = std::fs::write(lib_dir.join("CMakeLists.txt"), &proj.cmake_lists);
+            if let Err(e) = std::fs::create_dir_all(&lib_dir)
+                .and_then(|_| std::fs::write(lib_dir.join("jni_stubs.h"), &proj.jni_stubs_h))
+                .and_then(|_| std::fs::write(lib_dir.join(format!("{c_stem}.c")), &proj.source_c))
+                .and_then(|_| std::fs::write(lib_dir.join("CMakeLists.txt"), &proj.cmake_lists))
+            {
+                eprintln!("Failed to write CMake export to {}: {e}", lib_dir.display());
+                return ExitCode::from(1);
+            }
             exported_files += 1;
         }
         if !as_json {

@@ -50,7 +50,7 @@ pub fn emit_java_from_ssa_with_tries(
     } else {
         for (b_idx, block) in ssa.blocks.iter().enumerate() {
             if matches!(tier, Tier::Tier2LinearizedGoto) && b_idx > 0 {
-                out.push_str(&format!("  L_{:04x}:\n", block.start_offset));
+                out.push_str(&format!("  B{}:\n", block.id));
             }
             for stmt in &block.stmts {
                 emit_stmt(
@@ -786,12 +786,12 @@ fn format_rhs_ctx(rhs: &SsaRhs, ctx: Option<&VarContext>, depth: usize) -> Strin
         } => {
             format!("invokedynamic#{call_site_idx}({})", format_args(args, ctx))
         }
-        SsaRhs::Binary { op, lhs, rhs } => format!("{} {op} {}", vname(*lhs), vname(*rhs)),
+        SsaRhs::Binary { op, lhs, rhs } => format!("({} {op} {})", vname(*lhs), vname(*rhs)),
         SsaRhs::BinaryLit { op, lhs, lit } => {
             if *op == "rsub" {
-                format!("{lit} - {}", vname(*lhs))
+                format!("({lit} - {})", vname(*lhs))
             } else {
-                format!("{} {op} {lit}", vname(*lhs))
+                format!("({} {op} {lit})", vname(*lhs))
             }
         }
         SsaRhs::Unary { op, src } => format!("{op}({})", vname(*src)),

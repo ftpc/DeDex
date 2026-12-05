@@ -471,6 +471,18 @@ fn collect_dir_files(dir: &Path, out: &mut Vec<String>, depth: u8) {
     }
 }
 
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        s.chars().take(max_chars).collect()
+    }
+}
+
+fn ps_single_quote(s: &str) -> String {
+    s.replace('\'', "''")
+}
+
 fn render_visual_cfg(ui: &mut egui::Ui, dot: &str, dark_mode: bool) {
     let mut nodes: Vec<(usize, String)> = Vec::new();
     let mut edges: Vec<(usize, usize)> = Vec::new();
@@ -553,7 +565,7 @@ fn render_visual_cfg(ui: &mut egui::Ui, dot: &str, dark_mode: bool) {
         if let Some(nr) = pos_map.get(id) {
             painter.rect_filled(*nr, 5.0, node_fill);
             painter.rect_stroke(*nr, 5.0, egui::Stroke::new(1.0_f32, node_stroke));
-            let short_lbl = if lbl.len() > 26 { &lbl[..26] } else { lbl };
+            let short_lbl = truncate_chars(lbl, 26);
             painter.text(
                 nr.center(),
                 egui::Align2::CENTER_CENTER,
@@ -1336,11 +1348,11 @@ impl DedexApp {
         let safe_stem = sanitize_c_identifier(stem);
 
         if self.active_decompiler != "DeDex" {
-            let target = self.path_input.trim().trim_matches('"').to_string();
+            let target = ps_single_quote(self.path_input.trim().trim_matches('"'));
             let tool = self.active_decompiler.clone();
             match tool.as_str() {
                 "JADX" => {
-                    let out_dir = format!("dedex_out\\{safe_stem}_jadx");
+                    let out_dir = ps_single_quote(&format!("dedex_out\\{safe_stem}_jadx"));
                     let ps = format!(
                         "$exe = Get-ChildItem 'dedex_tools\\jadx' -Recurse -Filter 'jadx.bat' | Select-Object -First 1 -ExpandProperty FullName; \
                          if (-not $exe) {{ throw 'jadx.bat not found in dedex_tools\\jadx' }}; \
@@ -1355,7 +1367,7 @@ impl DedexApp {
                     return;
                 }
                 "Apktool" => {
-                    let out_dir = format!("dedex_out\\{safe_stem}_apktool");
+                    let out_dir = ps_single_quote(&format!("dedex_out\\{safe_stem}_apktool"));
                     let ps = format!(
                         "$jar = Get-ChildItem 'dedex_tools\\apktool' -Recurse -Filter '*.jar' | Select-Object -First 1 -ExpandProperty FullName; \
                          if (-not $jar) {{ throw 'apktool jar not found in dedex_tools\\apktool' }}; \
@@ -1745,19 +1757,28 @@ impl DedexApp {
     }
 
     fn signer_extra_args(&self) -> String {
-        let ks = self.keystore.path.trim().trim_matches('"');
+        let ks = ps_single_quote(self.keystore.path.trim().trim_matches('"'));
         if ks.is_empty() {
             return String::new();
         }
         let mut extra = format!(" --ks '{ks}'");
         if !self.keystore.alias.trim().is_empty() {
-            extra.push_str(&format!(" --ksAlias '{}'", self.keystore.alias.trim()));
+            extra.push_str(&format!(
+                " --ksAlias '{}'",
+                ps_single_quote(self.keystore.alias.trim())
+            ));
         }
         if !self.keystore.ks_pass.is_empty() {
-            extra.push_str(&format!(" --ksPass '{}'", self.keystore.ks_pass));
+            extra.push_str(&format!(
+                " --ksPass '{}'",
+                ps_single_quote(&self.keystore.ks_pass)
+            ));
         }
         if !self.keystore.key_pass.is_empty() {
-            extra.push_str(&format!(" --keyPass '{}'", self.keystore.key_pass));
+            extra.push_str(&format!(
+                " --keyPass '{}'",
+                ps_single_quote(&self.keystore.key_pass)
+            ));
         }
         extra
     }
@@ -1769,11 +1790,12 @@ impl DedexApp {
             return;
         }
         let extra = self.signer_extra_args();
+        let ps_apk = ps_single_quote(&apk);
         let ps = format!(
             "$jar = Get-ChildItem 'dedex_tools\\uber-apk-signer' -Recurse -Filter '*.jar' -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName; \
              if (-not $jar) {{ throw 'Uber APK Signer not installed. Download it from Plugins -> Marketplace.' }}; \
              New-Item -ItemType Directory -Force -Path 'dedex_out\\signed' | Out-Null; \
-             & java -jar $jar -a '{apk}' -o 'dedex_out\\signed'{extra}"
+             & java -jar $jar -a '{ps_apk}' -o 'dedex_out\\signed'{extra}"
         );
         self.spawn_bg_command(
             "Sign APK (Uber APK Signer)",
@@ -2002,9 +2024,12 @@ impl DedexApp {
             .filter(|s| !s.is_empty())
             .unwrap_or("app");
         let safe_stem = sanitize_c_identifier(stem);
-        let decomp_dir = format!("dedex_out\\{safe_stem}_project");
-        if Path::new(&decomp_dir).is_dir() {
+        let decomp_dir = format!("dedex_out\\{safe_stem}");
+        let proj_dir = format!("dedex_out\\{safe_stem}_project");
+        if Path::new(&decomp_dir).join("app").is_dir() {
             decomp_dir
+        } else if Path::new(&proj_dir).is_dir() {
+            proj_dir
         } else {
             "dedex_export_gradle".to_string()
         }
@@ -2072,7 +2097,7 @@ impl DedexApp {
                     recompilable_java,
                     ..
                 } if java_root.is_dir() => {
-                    let rel = decompiled.java_name.replace('.', "/");
+                    let rel = decompiled.java_name.replace('.', "/").replace('$', "_");
                     let dest = java_root.join(format!("{rel}.java"));
                     if let Some(parent) = dest.parent() {
                         let _ = std::fs::create_dir_all(parent);
@@ -2121,11 +2146,16 @@ impl DedexApp {
                 .and_then(|m| m.target_sdk)
                 .unwrap_or(35);
             let has_cmake = proj_path.join("app/src/main/cpp/CMakeLists.txt").exists();
-            let _ = std::fs::write(
+            if let Err(e) = std::fs::write(
                 proj_path.join("app/build.gradle"),
                 build_app_gradle_file(pkg_id, min_sdk, target_sdk, usize::from(has_cmake), &cp),
-            );
-            let _ = std::fs::write(proj_path.join("pom.xml"), build_maven_pom_file(pkg_id, &cp));
+            )
+            .and_then(|_| {
+                std::fs::write(proj_path.join("pom.xml"), build_maven_pom_file(pkg_id, &cp))
+            }) {
+                self.status_msg = format!("Failed to write build files: {e}");
+                return;
+            }
             let cp_json = serde_json::to_string_pretty(&cp).unwrap_or_else(|_| "{}".to_string());
             let _ = std::fs::write(proj_path.join("classpath_report.json"), cp_json);
             self.status_msg = format!(
@@ -2326,7 +2356,7 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
                 let proj_dir = self.active_project_dir();
                 let java_root = Path::new(&proj_dir).join("app/src/main/java");
                 if java_root.is_dir() {
-                    let rel = decompiled.java_name.replace('.', "/");
+                    let rel = decompiled.java_name.replace('.', "/").replace('$', "_");
                     let proj_file = java_root.join(format!("{rel}.java"));
                     if let Some(parent) = proj_file.parent() {
                         let _ = std::fs::create_dir_all(parent);
@@ -2415,10 +2445,8 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
                 self.path_input = proj.source_package;
                 if has_source {
                     self.open_target();
-                    self.status_msg = format!(
-                        "Imported DeDex project and re-opened package ({} classes)",
-                        self.classes.len()
-                    );
+                    self.status_msg =
+                        format!("Imported DeDex project; loading '{}'...", self.path_input);
                 } else {
                     self.manifest = proj.manifest;
                     self.signatures = proj.signatures;
@@ -2837,8 +2865,8 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
                                     clicked = Some(hit.text.clone());
                                 }
                             } else {
-                                let preview = if hit.text.len() > 72 {
-                                    format!("[str] \"{}...\"", &hit.text[..72])
+                                let preview = if hit.text.chars().count() > 72 {
+                                    format!("[str] \"{}...\"", truncate_chars(&hit.text, 72))
                                 } else {
                                     format!("[str] \"{}\"", hit.text)
                                 };
@@ -5438,7 +5466,14 @@ impl DedexApp {
         }
         if self.search_dialog.project_panel_1 {
             for cls_desc in &self.classes {
-                if !matches_glob_filters(cls_desc, &self.search_dialog.filters) {
+                let java_file_hint = format!(
+                    "{}.java",
+                    cls_desc
+                        .trim_start_matches('L')
+                        .trim_end_matches(';')
+                        .replace('$', "_")
+                );
+                if !matches_glob_filters(&java_file_hint, &self.search_dialog.filters) {
                     continue;
                 }
                 if let Ok(ranges) = find_matches_with_options(

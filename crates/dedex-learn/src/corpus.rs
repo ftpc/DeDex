@@ -65,14 +65,20 @@ impl FailureCorpus {
             return Ok(Self::default());
         }
         let raw = fs::read_to_string(path)?;
-        let entries: Vec<FailureEntry> = serde_json::from_str(&raw).unwrap_or_default();
+        let entries: Vec<FailureEntry> =
+            serde_json::from_str(&raw).map_err(|e| dedex_core::DedexError::InvalidFormat {
+                format: "FailureCorpus",
+                reason: e.to_string(),
+            })?;
         Ok(Self { entries })
     }
 
     /// Saves the Failure Corpus to disk.
     pub fn save(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
         }
         let json = serde_json::to_string_pretty(&self.entries).unwrap_or_else(|_| "[]".to_string());
         fs::write(path, json)?;

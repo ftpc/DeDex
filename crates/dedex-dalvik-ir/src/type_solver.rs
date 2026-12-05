@@ -29,7 +29,8 @@ pub fn solve_types(ssa: &SsaMethod) -> TypeSolveResult {
                 if let SsaStmtKind::Assign { dst, rhs } = &stmt.kind {
                     let inferred = match rhs {
                         SsaRhs::Var(src) => res.types.get(src).cloned(),
-                        SsaRhs::IntConst(0, false) => Some("I".to_string()),
+                        SsaRhs::IntConst(0, false) => None,
+                        SsaRhs::IntConst(1, false) => None,
                         SsaRhs::IntConst(_, true) => Some("J".to_string()),
                         SsaRhs::IntConst(_, false) => Some("I".to_string()),
                         SsaRhs::StrConst(_) => Some("Ljava/lang/String;".to_string()),
@@ -100,13 +101,19 @@ pub fn solve_types(ssa: &SsaMethod) -> TypeSolveResult {
                     };
 
                     if let Some(ty) = inferred {
-                        if let Some(existing) = res.types.get(dst) {
-                            if existing != &ty
-                                && !stubs.is_subtype_of(&ty, existing)
-                                && !stubs.is_subtype_of(existing, &ty)
+                        if let Some(existing) = res.types.get(dst).cloned() {
+                            if matches!(rhs, SsaRhs::Phi(_))
+                                && existing != ty
+                                && ty == "Ljava/lang/Object;"
+                            {
+                                res.types.insert(*dst, ty);
+                                changed = true;
+                            } else if existing != ty
+                                && !stubs.is_subtype_of(&ty, &existing)
+                                && !stubs.is_subtype_of(&existing, &ty)
                             {
                                 // Only flag conflict between incompatible primitive/reference kinds
-                                let ex_ref = TypeDescriptor::parse(existing)
+                                let ex_ref = TypeDescriptor::parse(&existing)
                                     .is_some_and(|t| t.is_reference());
                                 let new_ref =
                                     TypeDescriptor::parse(&ty).is_some_and(|t| t.is_reference());

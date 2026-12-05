@@ -71,7 +71,11 @@ pub fn inspect_signatures(data: &[u8], zip: &LenientZip<'_>) -> Result<Signature
         return Ok(report);
     }
     let size_of_block_footer = read_u64_le(data, cd_off - 24)? as usize;
-    let block_start = match cd_off.checked_sub(size_of_block_footer + 8) {
+    let block_total = match size_of_block_footer.checked_add(8) {
+        Some(v) => v,
+        None => return Ok(report),
+    };
+    let block_start = match cd_off.checked_sub(block_total) {
         Some(s) => s,
         None => return Ok(report),
     };
@@ -87,11 +91,14 @@ pub fn inspect_signatures(data: &[u8], zip: &LenientZip<'_>) -> Result<Signature
     let pairs_end = cd_off - 24;
     while cursor + 12 <= pairs_end {
         let pair_len = read_u64_le(data, cursor)? as usize;
-        if pair_len < 4 || cursor + 8 + pair_len > pairs_end {
+        let Some(pair_end) = cursor.checked_add(8).and_then(|v| v.checked_add(pair_len)) else {
+            break;
+        };
+        if pair_len < 4 || pair_end > pairs_end {
             break;
         }
         let id = read_u32_le(data, cursor + 8)?;
-        let value = &data[cursor + 12..cursor + 8 + pair_len];
+        let value = &data[cursor + 12..pair_end];
         match id {
             V2_BLOCK_ID => {
                 report.has_v2 = true;

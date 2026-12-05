@@ -44,6 +44,7 @@ impl TerminalKind {
 /// A single terminal tab instance.
 #[derive(Debug, Clone)]
 pub struct TerminalTab {
+    pub id: usize,
     pub title: String,
     pub kind: TerminalKind,
     pub cwd: PathBuf,
@@ -117,6 +118,7 @@ impl ConsolePanelState {
         };
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         self.tabs.push(TerminalTab {
+            id,
             title,
             kind,
             cwd,
@@ -189,7 +191,7 @@ impl ConsolePanelState {
             }
         }
 
-        let tab_idx = self.active_tab;
+        let tab_id = tab.id;
         let tx = self.term_tx.clone();
         let adb = adb_path.to_string();
         let cwd = tab.cwd.clone();
@@ -200,33 +202,30 @@ impl ConsolePanelState {
                 TerminalKind::Cmd => run_shell_in_dir("cmd", &["/C", &cmd_text], &cwd),
                 TerminalKind::PowerShell => {
                     let effective = if cmd_text.starts_with("adb ") && adb != "adb" {
-                        cmd_text.replacen("adb", &adb, 1)
+                        let quoted_adb = format!("& '{}'", adb.replace('\'', "''"));
+                        cmd_text.replacen("adb", &quoted_adb, 1)
                     } else {
                         cmd_text
                     };
                     run_shell_in_dir("powershell", &["-NoProfile", "-Command", &effective], &cwd)
                 }
                 TerminalKind::AdbShell => {
-                    let args: Vec<&str> = cmd_text.split_whitespace().collect();
-                    run_shell_in_dir(&adb, &args, &cwd)
+                    let args = split_shell_args(&cmd_text);
+                    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                    run_shell_in_dir(&adb, &arg_refs, &cwd)
                 }
             };
-            let _ = tx.send((tab_idx, result));
+            let _ = tx.send((tab_id, result));
         });
     }
 
     /// Drains completed background terminal commands into their tabs.
     pub fn poll_output(&mut self) -> bool {
         let mut received = false;
-        while let Ok((tab_idx, result)) = self.term_rx.try_recv() {
+        while let Ok((tab_id, result)) = self.term_rx.try_recv() {
             self.pending = self.pending.saturating_sub(1);
             received = true;
-            let target_idx = if tab_idx < self.tabs.len() {
-                tab_idx
-            } else {
-                0
-            };
-            if let Some(tab) = self.tabs.get_mut(target_idx) {
+            if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
                 tab.output.push_str(&result);
                 if !tab.output.ends_with('\n') {
                     tab.output.push('\n');
@@ -250,8 +249,31 @@ impl ConsolePanelState {
     }
 }
 
+fn split_shell_args(input: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    for ch in input.chars() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => current.push(ch),
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch.is_whitespace() => {
+                if !current.is_empty() {
+                    args.push(std::mem::take(&mut current));
+                }
+            }
+            None => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        args.push(current);
+    }
+    args
+}
+
 fn run_dedex_cli_command(cmd_line: &str, cwd: &Path) -> String {
-    let args: Vec<&str> = cmd_line.split_whitespace().collect();
+    let args = split_shell_args(cmd_line);
     let exe = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.join("dedex.exe")))

@@ -20,7 +20,6 @@ use serde_json::{json, Value};
 struct JsonRpcRequest {
     #[allow(dead_code)]
     jsonrpc: Option<String>,
-    id: Option<Value>,
     method: String,
     #[serde(default)]
     params: Value,
@@ -105,11 +104,33 @@ pub fn run_stdio_server() -> io::Result<()> {
         if trimmed.is_empty() {
             continue;
         }
-        let Ok(req) = serde_json::from_str::<JsonRpcRequest>(trimmed) else {
-            continue;
+        let raw_val: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                let err_resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32700, "message": format!("Parse error: {e}") }
+                });
+                let serialized = serde_json::to_string(&err_resp).unwrap_or_default();
+                writeln!(stdout, "{serialized}")?;
+                stdout.flush()?;
+                continue;
+            }
         };
-        let Some(id) = req.id.clone() else {
-            continue; // notification
+        let Some(id) = raw_val.get("id").cloned() else {
+            continue; // notification (no "id" key)
+        };
+        let Ok(req) = serde_json::from_value::<JsonRpcRequest>(raw_val) else {
+            let err_resp = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32600, "message": "Invalid Request" }
+            });
+            let serialized = serde_json::to_string(&err_resp).unwrap_or_default();
+            writeln!(stdout, "{serialized}")?;
+            stdout.flush()?;
+            continue;
         };
 
         let resp = handle_request(id, &req.method, &req.params);
@@ -190,7 +211,10 @@ fn load_mcp_bundle(
             let slices = extract_embedded_dex_slices(bytes).map_err(|e| e.to_string())?;
             let dex_buffers = slices
                 .into_iter()
-                .map(|s| bytes[s.offset..s.offset + s.size].to_vec())
+                .filter_map(|s| {
+                    let end = s.offset.checked_add(s.size)?;
+                    bytes.get(s.offset..end).map(|sl| sl.to_vec())
+                })
                 .collect();
             Ok(PackageBundle {
                 dex_buffers,

@@ -304,7 +304,9 @@ fn decode_35c_args(insns: &[u16], pc: usize, w0: u16) -> Vec<u16> {
 fn decode_3rc_args(insns: &[u16], pc: usize, w0: u16) -> Vec<u16> {
     let count = (w0 >> 8) & 0xff;
     let start = u16_at(insns, pc + 2);
-    (0..count.min(255)).map(|i| start + i).collect()
+    (0..count.min(255))
+        .map(|i| start.saturating_add(i))
+        .collect()
 }
 
 /// Parses `(case_key, target_pc)` pairs from a `packed-switch` or `sparse-switch` payload.

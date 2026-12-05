@@ -73,6 +73,8 @@ pub fn triage_package(path: &Path, corpus_path: Option<&Path>) -> Result<TriageR
                             || s.contains("InMemoryDexClassLoader")
                             || s.contains("http://")
                             || s.contains("TrustManager")
+                            || s.contains("ALLOW_ALL_HOSTNAME_VERIFIER")
+                            || s.contains("addJavascriptInterface")
                         {
                             observed_strings.push(s);
                         }

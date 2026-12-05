@@ -17,7 +17,15 @@ pub fn decode_aab_manifest_proto(data: &[u8]) -> Result<ManifestSummary> {
     Ok(summary)
 }
 
+const MAX_XML_DEPTH: usize = 128;
+
 fn parse_xml_node(bytes: &[u8], summary: &mut ManifestSummary, depth: usize) -> Result<()> {
+    if depth >= MAX_XML_DEPTH {
+        return Err(dedex_core::DedexError::InvalidFormat {
+            format: "AAB Protobuf",
+            reason: format!("XML nesting depth exceeds limit {MAX_XML_DEPTH}"),
+        });
+    }
     let mut cur = 0;
     while cur < bytes.len() {
         let tag = read_varint(bytes, &mut cur)?;

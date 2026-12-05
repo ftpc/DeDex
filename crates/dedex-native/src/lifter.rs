@@ -291,6 +291,7 @@ fn lift_symbol_internal(
                     if word == 0xe12f_ff1e {
                         c_body.push_str(&format!("  loc_{pc:x}:\n    return r0;\n"));
                         nir_ops.push(NirOp::Ret);
+                        break;
                     } else if (word & 0x0f00_0000) == 0x0b00_0000 {
                         let imm24 = ((word & 0x00ff_ffff) as i32) << 8 >> 6;
                         let tgt = (pc as i64 + 8 + imm24 as i64).max(0) as u64;
@@ -521,19 +522,21 @@ fn lift_aarch64_word(pc: u64, word: u32) -> NirOp {
     if word == 0xd65f_03c0 {
         return NirOp::Ret;
     }
-    // MOVZ Xd, #imm16 (0xd2800000 mask 0xff800000)
+    // MOVZ Xd, #imm16, LSL #(hw*16) (0xd2800000 mask 0xff800000)
     if (word & 0xff80_0000) == 0xd280_0000 {
         let rd = word & 0x1f;
-        let imm16 = ((word >> 5) & 0xffff) as i64;
+        let hw = ((word >> 21) & 0x3) * 16;
+        let imm16 = (((word >> 5) & 0xffff) as i64) << hw;
         return NirOp::MovImm {
             dst: format!("x{rd}"),
             imm: imm16,
         };
     }
-    // MOVZ Wd, #imm16 (0x52800000 mask 0xff800000)
+    // MOVZ Wd, #imm16, LSL #(hw*16) (0x52800000 mask 0xff800000)
     if (word & 0xff80_0000) == 0x5280_0000 {
         let rd = word & 0x1f;
-        let imm16 = ((word >> 5) & 0xffff) as i64;
+        let hw = ((word >> 21) & 0x1) * 16;
+        let imm16 = (((word >> 5) & 0xffff) as i64) << hw;
         return NirOp::MovImm {
             dst: format!("w{rd}"),
             imm: imm16,
@@ -597,12 +600,13 @@ fn lift_aarch64_word_deep(pc: u64, word: u32) -> NirOp {
     // BLR Xn (0xd63f0000 mask 0xfffffc1f)
     if (word & 0xffff_fc1f) == 0xd63f_0000 {
         return NirOp::Call {
-            target: format!("(*x{rn})"),
+            target: format!("blr_x{rn}"),
         };
     }
-    // ADD Xd, Xn, #imm12 (0x91000000 mask 0xff800000)
+    // ADD Xd, Xn, #imm12{, LSL #12} (0x91000000 mask 0xff800000)
     if (word & 0xff80_0000) == 0x9100_0000 {
-        let imm12 = ((word >> 10) & 0xfff) as i64;
+        let sh = if ((word >> 22) & 1) == 1 { 12 } else { 0 };
+        let imm12 = (((word >> 10) & 0xfff) as i64) << sh;
         if imm12 == 0 {
             return NirOp::MovReg {
                 dst: format!("x{rd}"),
@@ -616,9 +620,10 @@ fn lift_aarch64_word_deep(pc: u64, word: u32) -> NirOp {
         };
     }
 
-    // SUB Xd, Xn, #imm12 (0xd1000000 mask 0xff800000)
+    // SUB Xd, Xn, #imm12{, LSL #12} (0xd1000000 mask 0xff800000)
     if (word & 0xff80_0000) == 0xd100_0000 {
-        let imm12 = ((word >> 10) & 0xfff) as i64;
+        let sh = if ((word >> 22) & 1) == 1 { 12 } else { 0 };
+        let imm12 = (((word >> 10) & 0xfff) as i64) << sh;
         return NirOp::Sub {
             dst: format!("x{rd}"),
             lhs: format!("x{rn}"),
@@ -841,7 +846,8 @@ pub fn emit_recompilable_c_unit(
     let sig = c_signature_override
         .map(str::to_string)
         .unwrap_or_else(|| format!("int64_t {fn_ident}(void* arg0, void* arg1)"));
-    let is_void_return = sig.starts_with("void ") || sig.contains(" void ");
+    let sig_ret = sig.split('(').next().unwrap_or(sig.as_str()).trim();
+    let is_void_return = sig_ret == "void" || sig_ret.ends_with(" void");
     let ret_reg = default_ret_reg(hir.abi);
     let (regs, _) = collect_c_regs_and_calls(hir);
 
@@ -891,13 +897,21 @@ pub fn emit_recompilable_c_unit(
             NirOp::Mul { dst, lhs, rhs } => {
                 let d = sanitize_c_identifier(dst);
                 let l = sanitize_c_identifier(lhs);
-                let r = sanitize_c_identifier(rhs);
+                let r = if rhs.chars().all(|c| c.is_ascii_digit()) {
+                    rhs.clone()
+                } else {
+                    sanitize_c_identifier(rhs)
+                };
                 out.push_str(&format!("    {d} = {l} * {r};\n"));
             }
             NirOp::Bitwise { op, dst, lhs, rhs } => {
                 let d = sanitize_c_identifier(dst);
                 let l = sanitize_c_identifier(lhs);
-                let r = sanitize_c_identifier(rhs);
+                let r = if rhs.chars().all(|c| c.is_ascii_digit()) {
+                    rhs.clone()
+                } else {
+                    sanitize_c_identifier(rhs)
+                };
                 out.push_str(&format!("    {d} = {l} {op} {r};\n"));
             }
             NirOp::Load {

@@ -447,7 +447,14 @@ fn export_native_cpp_tree(
             if fns.is_empty() {
                 continue;
             }
-            fs::create_dir_all(cpp_dir)?;
+            let parts: Vec<&str> = lib_name.split(['/', '\\']).collect();
+            let abi = if parts.len() >= 2 {
+                sanitize_c_identifier(parts[parts.len() - 2])
+            } else {
+                "default".to_string()
+            };
+            let abi_dir = cpp_dir.join(&abi);
+            fs::create_dir_all(&abi_dir)?;
             let refs: Vec<(&NativeFunctionHir, Option<&str>)> =
                 fns.iter().map(|(h, s)| (h, s.as_deref())).collect();
             let proj = emit_cmake_jni_project(lib_name, &refs);
@@ -462,10 +469,11 @@ fn export_native_cpp_tree(
             } else {
                 stem
             });
-            fs::write(cpp_dir.join("jni_stubs.h"), &proj.jni_stubs_h)?;
-            fs::write(cpp_dir.join(format!("{c_stem}.c")), &proj.source_c)?;
+            fs::write(abi_dir.join("jni_stubs.h"), &proj.jni_stubs_h)?;
+            fs::write(abi_dir.join(format!("{c_stem}.c")), &proj.source_c)?;
+            let target_name = format!("{c_stem}_{abi}");
             cmake_all.push_str(&format!(
-                "add_library({c_stem} SHARED {c_stem}.c)\ntarget_include_directories({c_stem} PRIVATE ${{CMAKE_CURRENT_SOURCE_DIR}})\n"
+                "add_library({target_name} SHARED {abi}/{c_stem}.c)\ntarget_include_directories({target_name} PRIVATE ${{CMAKE_CURRENT_SOURCE_DIR}}/{abi})\n"
             ));
             written += 1;
         }

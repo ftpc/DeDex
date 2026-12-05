@@ -487,19 +487,22 @@ impl<'a> DexFile<'a> {
                         let Ok(size_sleb) = read_sleb128(self.data, &mut cur) else {
                             break;
                         };
-                        let count = size_sleb.unsigned_abs().min(256);
+                        let total_count = size_sleb.unsigned_abs();
+                        let count = total_count.min(256);
                         let mut handlers = Vec::with_capacity(count as usize);
-                        for _ in 0..count {
+                        for idx in 0..total_count {
                             let Ok(ty_idx) = read_uleb128(self.data, &mut cur) else {
                                 break;
                             };
                             let Ok(addr) = read_uleb128(self.data, &mut cur) else {
                                 break;
                             };
-                            handlers.push(CatchTypeAddr {
-                                type_idx: Some(ty_idx),
-                                addr,
-                            });
+                            if idx < 256 {
+                                handlers.push(CatchTypeAddr {
+                                    type_idx: Some(ty_idx),
+                                    addr,
+                                });
+                            }
                         }
                         let catch_all_addr = if size_sleb <= 0 {
                             read_uleb128(self.data, &mut cur).ok()

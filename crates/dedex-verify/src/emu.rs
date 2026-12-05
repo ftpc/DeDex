@@ -185,16 +185,9 @@ impl DalvikMicroEmulator {
                     }
                 }
                 InsnKind::IfCmp { cond, a, b, target } => {
-                    let va = as_int(regs.get(a));
-                    let vb = b.as_ref().map(|rb| as_int(regs.get(rb))).unwrap_or(0);
-                    let taken = match cond {
-                        CmpOp::Eq => va == vb,
-                        CmpOp::Ne => va != vb,
-                        CmpOp::Lt => va < vb,
-                        CmpOp::Ge => va >= vb,
-                        CmpOp::Gt => va > vb,
-                        CmpOp::Le => va <= vb,
-                    };
+                    let va = regs.get(a);
+                    let vb = b.as_ref().and_then(|rb| regs.get(rb));
+                    let taken = eval_if_cmp_values(*cond, va, vb);
                     if taken {
                         let dst_off = (insn.offset as i64 + *target as i64).max(0) as u32;
                         if let Some(&next) = offset_to_idx.get(&dst_off) {
@@ -436,6 +429,48 @@ fn as_int(val: Option<&EmuValue>) -> i64 {
     }
 }
 
+fn is_ref_value(val: Option<&EmuValue>) -> bool {
+    matches!(
+        val,
+        Some(EmuValue::Obj(_) | EmuValue::Arr(_) | EmuValue::Str(_))
+    )
+}
+
+pub(crate) fn eval_if_cmp_values(
+    cond: CmpOp,
+    lhs: Option<&EmuValue>,
+    rhs: Option<&EmuValue>,
+) -> bool {
+    if is_ref_value(lhs) || is_ref_value(rhs) {
+        let eq = match (lhs, rhs) {
+            (Some(EmuValue::Null), Some(EmuValue::Int(0)))
+            | (Some(EmuValue::Int(0)), Some(EmuValue::Null))
+            | (Some(EmuValue::Null), None)
+            | (None, Some(EmuValue::Null))
+            | (Some(EmuValue::Int(0)), None)
+            | (None, Some(EmuValue::Int(0)))
+            | (None, None) => true,
+            (Some(l), Some(r)) => l == r,
+            _ => false,
+        };
+        return match cond {
+            CmpOp::Eq => eq,
+            CmpOp::Ne => !eq,
+            _ => false,
+        };
+    }
+    let va = as_int(lhs);
+    let vb = as_int(rhs);
+    match cond {
+        CmpOp::Eq => va == vb,
+        CmpOp::Ne => va != vb,
+        CmpOp::Lt => va < vb,
+        CmpOp::Ge => va >= vb,
+        CmpOp::Gt => va > vb,
+        CmpOp::Le => va <= vb,
+    }
+}
+
 pub(crate) fn eval_binop(op: &str, l: i64, r: i64) -> i64 {
     match op {
         "+" => l.wrapping_add(r),
@@ -449,6 +484,15 @@ pub(crate) fn eval_binop(op: &str, l: i64, r: i64) -> i64 {
         "<<" => l.wrapping_shl((r & 0x3f) as u32),
         ">>" => l.wrapping_shr((r & 0x3f) as u32),
         ">>>" => ((l as u64).wrapping_shr((r & 0x3f) as u32)) as i64,
+        "cmp-long" | "cmpl-float" | "cmpg-float" | "cmpl-double" | "cmpg-double" => {
+            if l < r {
+                -1
+            } else if l > r {
+                1
+            } else {
+                0
+            }
+        }
         _ => 0,
     }
 }

@@ -79,16 +79,16 @@ const CORE_CLASS_STUBS: &[ApiClassStub] = &[
         min_api: 1,
     },
     ApiClassStub {
-        descriptor: "Landroid/os/Binder;",
-        superclass: Some("Ljava/lang/Object;"),
-        is_interface: false,
-        min_api: 1,
-    },
-    ApiClassStub {
         descriptor: "Landroid/os/BaseBundle;",
         superclass: Some("Ljava/lang/Object;"),
         is_interface: false,
         min_api: 21,
+    },
+    ApiClassStub {
+        descriptor: "Landroid/os/Binder;",
+        superclass: Some("Ljava/lang/Object;"),
+        is_interface: false,
+        min_api: 1,
     },
     ApiClassStub {
         descriptor: "Landroid/os/Bundle;",

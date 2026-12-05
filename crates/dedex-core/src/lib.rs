@@ -47,6 +47,8 @@ mod tests {
         let stubs = AndroidApiStubs;
         assert!(stubs.is_subtype_of("Landroid/app/Activity;", "Landroid/content/Context;"));
         assert!(stubs.is_subtype_of("Landroid/app/Activity;", "Ljava/lang/Object;"));
+        assert!(stubs.lookup_class("Landroid/os/Binder;").is_some());
+        assert!(stubs.lookup_class("Landroid/os/BaseBundle;").is_some());
         assert!(!stubs.is_subtype_of("Ljava/lang/String;", "Landroid/app/Activity;"));
     }
 
