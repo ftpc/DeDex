@@ -115,7 +115,7 @@ flowchart LR
   <img src="images/DeDux_UI.png" alt="DeDex Desktop IDE Banner" width="760" />
 </p>
 
-Launch `dedex-ui.exe` for the 4-pane synchronized IDE featuring a Welcome page, Project Explorer + Classes tree, **Eclipse-style Right Outline** (`Method View | Full Class (.java)` + method list), **Bottom Panel** (`DeDex CLI`, `CMD`, `PowerShell`, `ADB` terminals + `Smali / CFG`, `JNI Xrefs`, `Manifest`, `Security`, `Reverify`, `🐞 Debug`), **Notepad++-style Search/Replace/Mark/Files/Projects dialog** (`Ctrl+F` / `Ctrl+H`), **Dalvik Step Debugger** (`F6`/`F10`/breakpoints/registers) & **ADB/JDWP**, **Library Import & Classpath Verification** with **Gradle + Maven (`pom.xml`)** export, and **One-Click Import, Rebuild & Sign APK** (`🔨 Import & Rebuild`).
+Launch `dedex-ui.exe` for the 4-pane synchronized IDE featuring a Welcome page, Project Explorer + Classes tree, **Right Outline Panel** (`Method View | Full Class (.java)` + method list), **Bottom Panel** (`DeDex CLI`, `CMD`, `PowerShell`, `ADB` terminals + `Smali / CFG`, `JNI Xrefs`, `Manifest`, `Security`, `Reverify`, `🐞 Debug`), **Floating Search, Replace & Mark Dialog** (`Ctrl+F` / `Ctrl+H`), **Dalvik Step Debugger** (`F6`/`F10`/breakpoints/registers) & **ADB/JDWP**, **Library Import & Classpath Verification** with **Gradle + Maven (`pom.xml`)** export, and **One-Click Import, Rebuild & Sign APK** (`🔨 Import & Rebuild`).
 
 ## Quickstart
 
