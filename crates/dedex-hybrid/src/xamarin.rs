@@ -66,9 +66,9 @@ pub fn parse_dotnet_assembly(data: &[u8]) -> Result<DotNetAssemblyInfo> {
             if cur > name_start {
                 stream_names.push(String::from_utf8_lossy(&data[name_start..cur]).into_owned());
             }
-            // Advance past null terminator and align to 4-byte boundary
+            // Advance past null terminator and align to 4-byte boundary relative to BSJB root
             cur += 1;
-            cur = (cur + 3) & !3;
+            cur = pos + (((cur - pos) + 3) & !3);
         }
     }
 

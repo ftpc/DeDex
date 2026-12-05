@@ -291,7 +291,7 @@ fn find_register_natives_binding(
                     let sym_name = elf
                         .dynamic_symbols
                         .iter()
-                        .find(|s| s.is_defined && s.addr == fn_ptr)
+                        .find(|s| s.is_defined && (s.addr & !1) == (fn_ptr & !1))
                         .map(|s| s.name.clone());
                     return Some((sym_name, fn_ptr));
                 }

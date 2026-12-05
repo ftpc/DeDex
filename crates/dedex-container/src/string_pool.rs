@@ -84,12 +84,12 @@ impl StringPool {
 }
 
 fn decode_utf8_entry(slice: &[u8]) -> String {
-    let mut pos = 0;
+    let mut pos: usize = 0;
     // Skip UTF-16 length prefix (1 or 2 bytes)
-    pos += varint_len(slice, pos);
+    pos = pos.saturating_add(varint_len(slice, pos)).min(slice.len());
     // Read UTF-8 byte length (1 or 2 bytes)
     let (byte_len, used) = read_utf8_len(slice, pos);
-    pos += used;
+    pos = pos.saturating_add(used).min(slice.len());
     let end = pos.saturating_add(byte_len).min(slice.len());
     String::from_utf8_lossy(&slice[pos..end]).into_owned()
 }

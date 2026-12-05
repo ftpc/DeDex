@@ -64,23 +64,65 @@ pub fn verify_and_heal_method(
 fn has_balanced_braces(code: &str) -> bool {
     let mut depth: i32 = 0;
     let mut in_str = false;
-    let mut prev = '\0';
-    for ch in code.chars() {
-        if ch == '"' && prev != '\\' {
-            in_str = !in_str;
-        } else if !in_str {
-            match ch {
-                '{' => depth += 1,
-                '}' => {
-                    depth -= 1;
-                    if depth < 0 {
-                        return false;
-                    }
-                }
-                _ => {}
+    let mut in_char = false;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
+    let mut escaped = false;
+    let mut chars = code.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_line_comment {
+            if ch == '\n' {
+                in_line_comment = false;
             }
+            continue;
         }
-        prev = ch;
+        if in_block_comment {
+            if ch == '*' && chars.peek() == Some(&'/') {
+                let _ = chars.next();
+                in_block_comment = false;
+            }
+            continue;
+        }
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        if in_char {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '\'' {
+                in_char = false;
+            }
+            continue;
+        }
+        match ch {
+            '/' if chars.peek() == Some(&'/') => {
+                let _ = chars.next();
+                in_line_comment = true;
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                let _ = chars.next();
+                in_block_comment = true;
+            }
+            '"' => in_str = true,
+            '\'' => in_char = true,
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
     }
-    depth == 0 && !in_str
+    depth == 0 && !in_str && !in_char && !in_block_comment
 }

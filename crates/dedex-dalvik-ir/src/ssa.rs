@@ -292,7 +292,7 @@ pub fn lift_to_ssa_with_params(
             }
         }
 
-        for insn in &block.insns {
+        for (insn_idx, insn) in block.insns.iter().enumerate() {
             let off = insn.offset;
             match &insn.kind {
                 InsnKind::Nop => {}
@@ -574,13 +574,24 @@ pub fn lift_to_ssa_with_params(
                         .iter()
                         .map(|&r| read_var(r, &mut reg_map, &mut next_id))
                         .collect();
-                    stmts.push(SsaStmt {
-                        offset: off,
-                        kind: SsaStmtKind::InvokeCustomVoid {
+                    let next_is_move_result = insn_idx
+                        .checked_add(1)
+                        .and_then(|ni| block.insns.get(ni))
+                        .is_some_and(|ni| matches!(ni.kind, InsnKind::MoveResult { .. }));
+                    if next_is_move_result {
+                        last_invoke_result = Some(SsaRhs::InvokeCustom {
                             call_site_idx: *call_site_idx,
                             args: arg_vars,
-                        },
-                    });
+                        });
+                    } else {
+                        stmts.push(SsaStmt {
+                            offset: off,
+                            kind: SsaStmtKind::InvokeCustomVoid {
+                                call_site_idx: *call_site_idx,
+                                args: arg_vars,
+                            },
+                        });
+                    }
                 }
                 InsnKind::Binary { op, dst, lhs, rhs } => {
                     let l = read_var(*lhs, &mut reg_map, &mut next_id);

@@ -140,4 +140,21 @@ mod tests {
         assert_eq!(res.status, VerificationStatus::Verified);
         assert!(res.divergences.is_empty());
     }
+
+    #[test]
+    fn test_cmp_long_and_if_cmp_nullness_regression() {
+        assert_eq!(emu::eval_binop("cmp-long", 5, 10), -1);
+        assert_eq!(emu::eval_binop("cmp-long", 10, 5), 1);
+        assert_eq!(emu::eval_binop("cmp-long", 7, 7), 0);
+        assert!(!emu::eval_if_cmp_values(
+            dedex_dalvik_ir::CmpOp::Eq,
+            Some(&EmuValue::Obj(0)),
+            Some(&EmuValue::Int(0))
+        ));
+        assert!(emu::eval_if_cmp_values(
+            dedex_dalvik_ir::CmpOp::Ne,
+            Some(&EmuValue::Obj(0)),
+            Some(&EmuValue::Null)
+        ));
+    }
 }

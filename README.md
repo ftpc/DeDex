@@ -6,7 +6,7 @@
   <img src="https://img.shields.io/badge/CLI%20COMMANDS-13%20COMMANDS-orange?style=for-the-badge" alt="13 CLI Commands" />
   <img src="https://img.shields.io/badge/MCP%20TOOLS-9%20TOOLS-purple?style=for-the-badge" alt="9 MCP Tools" />
   <br />
-  <img src="https://img.shields.io/badge/TESTS-39%20PASSING%20100%25-brightgreen?style=for-the-badge" alt="39 Tests Passing" />
+  <img src="https://img.shields.io/badge/TESTS-40%20PASSING%20100%25-brightgreen?style=for-the-badge" alt="40 Tests Passing" />
   <img src="https://img.shields.io/badge/CLIPPY-0%20WARNINGS-brightgreen?style=for-the-badge" alt="0 Warnings" />
   <img src="https://img.shields.io/badge/LICENSE-APACHE--2.0%20%2F%20MIT-blueviolet?style=for-the-badge" alt="License Apache-2.0 / MIT" />
 </p>

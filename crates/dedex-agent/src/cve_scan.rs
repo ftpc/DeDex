@@ -45,7 +45,10 @@ pub fn scan_rodata_advisories(lib_name: &str, rodata: &[u8]) -> Vec<AuditFinding
             evidence: lib_name.to_string(),
         });
     }
-    if text.contains("inflate 1.2.") && !text.contains("1.2.13") {
+    if text
+        .lines()
+        .any(|l| l.contains("inflate 1.2.") && !l.contains("1.2.13"))
+    {
         findings.push(AuditFinding {
             rule_id: "CVE-NATIVE-ZLIB-LEGACY".to_string(),
             masvs_or_mitre: "CWE-787".to_string(),

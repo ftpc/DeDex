@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::process::Command;
 
 use dedex_core::{DedexError, Result, VerificationStatus};
-use dedex_dalvik_ir::{CmpOp, DecodedInsn, SsaId, SsaMethod, SsaRhs, SsaStmtKind};
+use dedex_dalvik_ir::{DecodedInsn, SsaId, SsaMethod, SsaRhs, SsaStmtKind};
 use dedex_dex::DexFile;
 use serde::{Deserialize, Serialize};
 
@@ -136,19 +136,11 @@ impl SsaInterpreter {
                         target_block,
                         fallthrough_block,
                     } => {
-                        let va = as_int(env.get(lhs));
-                        let vb = rhs
-                            .and_then(|r| env.get(&r))
-                            .map(|v| as_int(Some(v)))
-                            .unwrap_or(0);
-                        let taken = match cond {
-                            CmpOp::Eq => va == vb,
-                            CmpOp::Ne => va != vb,
-                            CmpOp::Lt => va < vb,
-                            CmpOp::Ge => va >= vb,
-                            CmpOp::Gt => va > vb,
-                            CmpOp::Le => va <= vb,
-                        };
+                        let taken = crate::emu::eval_if_cmp_values(
+                            *cond,
+                            env.get(lhs),
+                            rhs.and_then(|r| env.get(&r)),
+                        );
                         prev_block_idx = Some(block_idx);
                         block_idx = if taken {
                             *target_block
@@ -188,12 +180,18 @@ impl SsaInterpreter {
                             }
                         }
                     }
-                    SsaStmtKind::Switch { expr, cases, .. } => {
+                    SsaStmtKind::Switch {
+                        expr,
+                        cases,
+                        default_block,
+                    } => {
                         let key = as_int(env.get(expr)) as i32;
                         prev_block_idx = Some(block_idx);
                         if let Some((_, target_b)) = cases.iter().find(|(k, _)| *k == key) {
                             block_idx = *target_b;
-                        } else if let Some(&def) = block.succs.first() {
+                        } else if let Some(def) =
+                            default_block.or_else(|| block.succs.first().copied())
+                        {
                             block_idx = def;
                         } else {
                             break;
@@ -515,10 +513,14 @@ pub fn check_javac_recompilable(
         return (false, None, None);
     }
 
-    let tmp_dir = std::env::temp_dir().join("dedex_reverify");
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_dir =
+        std::env::temp_dir().join(format!("dedex_reverify_{}_{}", std::process::id(), seq));
     let _ = std::fs::create_dir_all(&tmp_dir);
     let src_path = tmp_dir.join(java_filename);
     if std::fs::write(&src_path, java_source).is_err() {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
         return (
             true,
             Some(false),
@@ -526,7 +528,7 @@ pub fn check_javac_recompilable(
         );
     }
 
-    match Command::new("javac").arg(&src_path).output() {
+    let out_res = match Command::new("javac").arg(&src_path).output() {
         Ok(out) => {
             let ok = out.status.success();
             let diag = if ok {
@@ -537,7 +539,9 @@ pub fn check_javac_recompilable(
             (true, Some(ok), diag)
         }
         Err(e) => (true, Some(false), Some(e.to_string())),
-    }
+    };
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    out_res
 }
 
 fn eval_rhs(

@@ -139,7 +139,10 @@ impl<'a> ElfFile<'a> {
         if phoff > 0 && phentsize >= if is_64 { 56 } else { 32 } {
             for i in 0..phnum.min(1024) {
                 let off = phoff.saturating_add(i.saturating_mul(phentsize));
-                if off + phentsize > data.len() {
+                if off
+                    .checked_add(phentsize)
+                    .is_none_or(|end| end > data.len())
+                {
                     break;
                 }
                 let (p_type, offset, vaddr, filesz) = if is_64 {
@@ -172,7 +175,10 @@ impl<'a> ElfFile<'a> {
         if shoff > 0 && shentsize >= if is_64 { 64 } else { 40 } {
             for i in 0..shnum.min(4096) {
                 let off = shoff.saturating_add(i.saturating_mul(shentsize));
-                if off + shentsize > data.len() {
+                if off
+                    .checked_add(shentsize)
+                    .is_none_or(|end| end > data.len())
+                {
                     break;
                 }
                 let (sh_name, sh_type, addr, offset, size, link) = if is_64 {
@@ -216,6 +222,7 @@ impl<'a> ElfFile<'a> {
             .collect();
 
         let mut dynamic_symbols = Vec::new();
+        let mut seen_syms = std::collections::HashSet::new();
         for sec in &sections {
             // SHT_DYNSYM (11) or SHT_SYMTAB (2)
             if sec.sh_type == 11 || sec.sh_type == 2 {
@@ -224,7 +231,13 @@ impl<'a> ElfFile<'a> {
                     .and_then(|s| slice_range(data, s.offset, s.size))
                     .unwrap_or(&[]);
                 if let Some(sym_bytes) = slice_range(data, sec.offset, sec.size) {
-                    parse_symbols(sym_bytes, strtab, is_64, &mut dynamic_symbols);
+                    let mut parsed = Vec::new();
+                    parse_symbols(sym_bytes, strtab, is_64, &mut parsed);
+                    for s in parsed {
+                        if seen_syms.insert((s.name.clone(), s.addr)) {
+                            dynamic_symbols.push(s);
+                        }
+                    }
                 }
             }
         }
